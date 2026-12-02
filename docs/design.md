@@ -1108,13 +1108,19 @@ uncertainty.
 - A wait on an external job that is already terminal is not a wait: `fleet_wait`/`fleet_status paused`
   return the job's state and disposition instead of pausing, and a declared deadline is bounded by
   `fleet-wait-deadline-max-sec` so no single declaration can park a task beyond the watchdog's reach.
-- Registering an external job is bookkeeping, not an adapter. `fleet_external_job` is the only writer of
-  `external_jobs` and only an operator calls it, so a `completion_source` naming a push Fleet cannot
+- Registering an external job is bookkeeping, not an adapter. While the registering task has a runtime
+  that is not proven stopped, `fleet_external_job` from that operator is the only writer of its
+  `external_jobs` row, so a `completion_source` naming a push Fleet cannot
   observe — a spawned child session announcing into another session, a message to a runtime Fleet does not
   own — is not a completion path, and a wait declared on it can only end at its deadline. The remedy is
   doctrine, not a mechanism: the operator collects the result with a bounded collector inside the same
   turn and then marks the job terminal; where no collector exists, `blocked` is the correct phase, because
   it is actionable at once while a park is silent until it expires (note 22).
+- Once no runtime of the registering task is left unproven-stopped, the row has a second, audited writer:
+  `fleet_external_job_settle` (a commander: own fleet, and a root also its lieutenants' fleets) or
+  `M-x fleet-external-job-settle` (the owner, any fleet) sets a terminal state with a required reason,
+  stored as the disposition `settled by <actor>: <reason>`, and appends an `external-job` event naming
+  the actor and the previous state (note 24). It closes orphans; it is not a completion path either.
 - External/local jobs include stable identity and a completion path. Local ECA job events can satisfy a
   declared wait when supported.
 - An active tool call can be displayed with elapsed time; long duration alone does not prove it is wedged.
@@ -2270,7 +2276,8 @@ Each was driven by evidence from the installed pair (see `docs/eca-compatibility
     `fleet_wait` on that job id with a ~30-minute deadline (`task-paused`
     `fdcb0da5-b565-4a43-85ad-5ddda7e8b0de`, 12:19:43.449Z). The child finished 95 seconds later, at
     12:21:18.602Z, writing its result only into its own session trajectory on disk. Nothing in Fleet could
-    learn that: `fleet_external_job` is the only writer of `external_jobs` and only an operator calls it,
+    learn that: `fleet_external_job` is the only writer of `external_jobs` and only an operator calls it
+    (still true while that operator's runtime lives; note 24 added a writer for after it is gone),
     so the row stayed `running` and the task sat parked for about thirty minutes after its work was done,
     until the deadline expired (`1ed84647-7eac-4bfb-b7ac-9439cd7c4c9d`, 12:50:21.155Z) and its lieutenant
     read the trajectory off disk and messaged it. None of note 20's three parts applied: the deadline cap
@@ -2323,3 +2330,31 @@ Each was driven by evidence from the installed pair (see `docs/eca-compatibility
     silently on the operator's boot message or on a human message is not reported (no commander message
     is waiting on it; that silent finish is `TODO.md` D11's remaining case); no dashboard row, stall
     predicate or `fsum` change.
+
+24. **An orphaned external job can be settled, once its task's runtime is gone (2026-11-30).** Only the
+    registering task's live runtime could write its `external_jobs` row (F04), so a task torn down,
+    closed or stopped while a job it declared was `running`/`unknown` left the row open for good: park
+    counted it, snapshots listed it, and such rows accumulated in live fleets with no tool or command
+    able to close them. `fleet-core-external-job-settle` is the one other writer, behind
+    `fleet_external_job_settle` (commanders and lieutenants) and `M-x fleet-external-job-settle` (the
+    owner). Its authority starts where the operator's ends: it is refused (`runtime-not-stopped`) while
+    any runtime that may still act for the task is not proven stopped — the registering runtime or any
+    runtime of the task outside `stopped`/`never-launched`, so a retasked operator, which inherits its
+    task's jobs, and a `lost` or `stop-unknown` service (not proven gone) both keep the row theirs.
+    Scope reuses the lieutenant hierarchy as `fleet_decision_resolve` does: a commander settles its own
+    fleet's jobs and a root also its lieutenants' (`fleet-core-external-job-scope` over
+    `fleet-core-lieutenants`); a lieutenant reaches neither its parent nor a sibling (`forbidden`); the
+    owner is unscoped. The terminal set is `completed`/`failed`/`cancelled` — abandonment is `cancelled`
+    plus a reason, not a new state, so no schema change. The required reason becomes the disposition
+    `settled by <actor>: <reason>`, which is what `fleet_wait` returns to anyone who names the job; the
+    `external-job` event (non-actionable: there is nothing for anyone to deliver) records the previous
+    state and disposition, the reason, the registering runtime and the settling actor, fleet and runtime.
+    An already-terminal job is refused (`job-terminal`, with its state) rather than rewritten: the first
+    terminal fact stands, and a retry with the same `idempotency_key` and arguments replays the recorded
+    result through `fleet-store-with-action` without a second event (different arguments under that key:
+    `action-payload-mismatch`). `external_jobs` has no `entity_revision`, so there is no
+    `expected_revision`; the open-state check is the concurrency guard. Commander snapshots gained a
+    fleet-level `open-external-jobs` list, archived tasks' jobs included, because a torn-down task drops
+    out of `tasks` and with it the only place the job id appeared. Deliberately not done: no auto-expiry
+    or sweep, no bulk settle, no change to `fleet_external_job` for operators, and nothing external is
+    stopped or contacted.

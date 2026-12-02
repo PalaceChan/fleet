@@ -476,7 +476,7 @@ Returns (:revision N :fleets (FLEET...)) where each FLEET plist carries
 :tasks, :commander (runtime plist or nil), :pending-events, :open-decisions,
 :running-operations, :queued-wakes, and each task carries :runtime,
 :artifacts, :report-owed, :decisions, :operations, :external-jobs,
-:messages-recent."
+:messages-recent.  A fleet's :open-external-jobs also covers archived tasks."
   (let* ((fleets (if fleet-id
                      (let ((f (fleet-store-get store "fleets" fleet-id))) (and f (list f)))
                    (fleet-store-fleets store))))
@@ -494,6 +494,10 @@ Returns (:revision N :fleets (FLEET...)) where each FLEET plist carries
                              :running-operations (fleet-store-query store "SELECT * FROM operations WHERE fleet_id = ? AND state IN ('running','blocked','failed') ORDER BY created_at" fid)
                              ;; Delegations this fleet is party to, either side (docs/lieutenants.md §4).
                              :open-requests (fleet-store-query store "SELECT * FROM requests WHERE (parent_fleet_id = ? OR child_fleet_id = ?) AND state = 'open' ORDER BY created_at" fid fid)
+                             ;; Every running/unknown job of the fleet, archived tasks' included:
+                             ;; a torn-down task's job is invisible under :tasks, and settling it
+                             ;; (`fleet-core-external-job-settle') needs its id.
+                             :open-external-jobs (fleet-store-query store "SELECT j.id, j.task_id, t.name AS task_name, t.lifecycle AS task_lifecycle, j.system, j.job_ref, j.state, j.created_at FROM external_jobs j LEFT JOIN tasks t ON t.id = j.task_id WHERE j.fleet_id = ? AND j.state IN ('running','unknown') ORDER BY j.created_at" fid)
                              :tasks (mapcar (lambda (task) (fleet-store--task-projection store task))
                                             (fleet-store-tasks store fid))))))
            fleets))))

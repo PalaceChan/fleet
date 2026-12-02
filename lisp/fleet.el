@@ -9,7 +9,7 @@
 ;;; Commentary:
 
 ;; Public commands: `fleet-new', `fleet-dashboard', `fleet-park',
-;; `fleet-task-close', `fleet-destroy', `fleet-doctor', `fleet-watch-start', `fleet-watch-stop',
+;; `fleet-task-close', `fleet-external-job-settle', `fleet-destroy', `fleet-doctor', `fleet-watch-start', `fleet-watch-stop',
 ;; `fleet-commander-stop', `fleet-commander-replace', `fleet-commander-set-model',
 ;; `fleet-install-mcp'.
 ;; Requiring this file launches nothing.  See quickstart.md.
@@ -318,6 +318,55 @@ stopped and a change task's worktree must already be gone."
             (fleet-supervisor--changed (plist-get fleet :id))
             (message "Fleet %s: task %s closed and archived" name (plist-get task :name)))
         (fleet-error (user-error "Close refused — %s" (fleet-error-string err)))))))
+
+(defun fleet--read-settleable-job (store)
+  "Read an open external job that `fleet-core-external-job-settle' could admit.
+Open means `running' or `unknown'; admissible means no runtime of its task
+is left that is not proven stopped.  Returns the job row."
+  (let* ((jobs (cl-remove-if (lambda (job) (fleet-core-external-job-live-runtimes store job))
+                             (fleet-store-query store "SELECT * FROM external_jobs WHERE state IN ('running','unknown') ORDER BY created_at")))
+         (labels (mapcar (lambda (job)
+                           (let ((fleet (fleet-store-get store "fleets" (plist-get job :fleet-id)))
+                                 (task (fleet-store-get store "tasks" (plist-get job :task-id))))
+                             (cons (format "%s/%s  %s %s  (%s, job %s)"
+                                           (if fleet (fleet-core-fleet-selector store fleet) (plist-get job :fleet-id))
+                                           (or (plist-get task :name) (plist-get job :task-id))
+                                           (plist-get job :system) (plist-get job :job-ref) (plist-get job :state) (plist-get job :id))
+                                   job)))
+                         jobs)))
+    (unless labels (user-error "No running or unknown external job whose task's operator is stopped"))
+    (cdr (assoc (completing-read "Settle external job: " labels nil t) labels))))
+
+;;;###autoload
+(defun fleet-external-job-settle (job-id state reason)
+  "Settle external job JOB-ID as terminal STATE on your authority, with REASON.
+For a job left `running' or `unknown' by a task that can no longer update it:
+torn down, closed, or its operator stopped.  Every runtime of that task must
+be proven stopped; while one is not, its operator owns the job.  STATE is
+completed, failed or cancelled (cancelled for abandoned work); REASON says
+how you know and is recorded on the job and its event with you (`human') as
+the actor.  Nothing outside Fleet is stopped or contacted."
+  (interactive
+   (progn
+     (fleet--require-owner)
+     (let* ((store (fleet--store))
+            (job (fleet--read-settleable-job store))
+            (state (completing-read (format "Settle %s %s as: " (plist-get job :system) (plist-get job :job-ref))
+                                    fleet-core-terminal-job-states nil t))
+            (reason (string-trim (read-string "Reason (how you know the outcome): "))))
+       (when (string-empty-p reason) (user-error "A reason is required"))
+       (unless (yes-or-no-p (format "Mark %s %s (%s) as %s? Fleet only records this; nothing external is stopped. "
+                                    (plist-get job :system) (plist-get job :job-ref) (plist-get job :state) state))
+         (user-error "Not settled"))
+       (list (plist-get job :id) state reason))))
+  (fleet--require-owner)
+  (let ((store (fleet--store)))
+    (condition-case err
+        (let ((r (fleet-core-external-job-settle store :job-id job-id :state state :reason reason :actor fleet-core-actor-human)))
+          (fleet-supervisor--changed (plist-get r :fleet-id))
+          (message "External job %s settled as %s" job-id state)
+          r)
+      (fleet-error (user-error "Settle refused — %s" (fleet-error-string err))))))
 
 ;;;###autoload
 (defun fleet--fleet-and-lieutenants (store fleet)

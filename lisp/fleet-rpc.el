@@ -424,6 +424,16 @@ when neither is given, so callers decide whether that is allowed."
                             (fleet-core-external-job store :runtime-id (plist-get actor :runtime-id) :job-id (plist-get params :job_id) :system (plist-get params :system)
                                                      :job-ref (plist-get params :job_ref) :state (plist-get params :state) :completion-source (plist-get params :completion_source)
                                                      :deadline (plist-get params :deadline) :cancel-policy (plist-get params :cancel_policy) :disposition (plist-get params :disposition)))))
+        ("fleet_external_job_settle"
+         ;; Keyed inside the core like teardown (same logical actor and key
+         ;; space as the `mutation' wrapper), so the owner's M-x path shares
+         ;; the refusals.  Scope: own fleet, plus lieutenants' for a root.
+         (unless key (fleet-fail 'invalid-request "idempotency_key required"))
+         (let ((r (fleet-core-external-job-settle store :job-id (plist-get params :job_id) :state (plist-get params :state)
+                                                  :reason (plist-get params :reason) :actor logical :actor-fleet-id fid
+                                                  :actor-runtime-id (plist-get actor :runtime-id) :action-id key)))
+           (fleet-supervisor--changed (plist-get r :fleet-id))
+           r))
         ("fleet_events_pending"
          (fleet-supervisor-pending-for-commander store fid (min (or (plist-get params :limit) 100) fleet-rpc-max-page)
                                                  (eq (plist-get params :include_finished) t)))

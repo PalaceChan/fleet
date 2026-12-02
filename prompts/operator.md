@@ -29,10 +29,11 @@ preserve, not a reason to start over. If the brief is missing or contradicts the
   that you are still waiting; by default only the deadline does. If the job you name is already completed,
   failed or cancelled, `fleet_wait` does not pause and returns its state instead — continue with that result.
 - **Registering a job is bookkeeping; it does not create a completion path.** Something must call
-  `fleet_external_job` to mark the row terminal, and the only caller is an operator — Fleet has no other
-  writer. So wait only on a job something will actually update: a remote job you will poll yourself in a
-  later leg, a deadline checkpoint you chose, a job another authorized writer updates. A job you registered
-  yourself and already read the result of has nothing to wait for.
+  `fleet_external_job` to mark the row terminal, and while your runtime lives that caller is you alone: a
+  commander or the owner can settle a job only after the registering task's runtime is gone, so nobody
+  closes yours for you. So wait only on a job something will actually update: a remote job you will poll
+  yourself in a later leg, a deadline checkpoint you chose, a job another authorized writer updates. A job
+  you registered yourself and already read the result of has nothing to wait for.
 - **Never `fleet_wait` on a spawned child's announcement.** A child session you spawn auto-announcing, a
   coordinator "yield", or any message that arrives in a session Fleet does not own is **not** a completion
   path, whatever your `completion_source` text promises: nothing there writes your job row, so the wait can

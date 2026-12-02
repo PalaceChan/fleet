@@ -971,6 +971,85 @@ one operator cannot rewrite another task's record by supplying its id."
                                 :payload (list :job-id id :state state :system system)))
     (list :ok t :job-id id)))
 
+;;;; Settling an orphaned external job
+;;
+;; `fleet-core-external-job' lets only the registering task's live runtime
+;; write its job row, so a task torn down or stopped while a job it declared
+;; was `running'/`unknown' left that row open for good: park counted it,
+;; snapshots listed it and nothing could close it.  Settling is the one other
+;; writer, and it starts only where the operator's authority ends: when no
+;; runtime that could still act for the task is left.  While one is, the
+;; operator owns the row and the caller is told to message it.
+
+(defun fleet-core-external-job-live-runtimes (store job)
+  "Runtime rows that may still act for external JOB's task, oldest first.
+That is the registering runtime and every runtime of the job's task whose
+stop is not proven (`stopped'/`never-launched'): a retasked operator inherits
+its task's jobs, and a `lost' or `stop-unknown' service is not proven gone."
+  (fleet-store-query store "SELECT id, task_id, lifecycle FROM runtimes WHERE (id = ? OR task_id = ?) AND lifecycle NOT IN ('stopped','never-launched') ORDER BY created_at"
+                     (or (plist-get job :runtime-id) "") (plist-get job :task-id)))
+
+(defun fleet-core-external-job-scope (store fleet-id)
+  "Fleet ids whose external jobs FLEET-ID's commander may settle.
+Its own fleet and, for a root, its lieutenants' (`fleet-core-lieutenants');
+a lieutenant has none, so it reaches neither its parent nor its siblings."
+  (cons fleet-id (mapcar (lambda (f) (plist-get f :id)) (fleet-core-lieutenants store fleet-id))))
+
+(cl-defun fleet-core-external-job-settle (store &key job-id state reason actor actor-fleet-id actor-runtime-id action-id)
+  "Settle external JOB-ID as terminal STATE after its registering task stopped.
+ACTOR is the logical actor recorded on the row and event: a fleet commander
+\(`fleet-core-actor-commander', with ACTOR-FLEET-ID and ACTOR-RUNTIME-ID) or
+the owner (`fleet-core-actor-human', no fleet: every fleet is in scope).
+REASON is required: how the caller knows the outcome.  It is stored in the
+row's disposition as \"settled by ACTOR: REASON\".
+
+Refusals, each before any mutation: STATE outside
+`fleet-core-terminal-job-states' (`invalid-job'); a blank REASON
+\(`invalid-request'); an unknown JOB-ID (`no-such-job'); a job outside
+`fleet-core-external-job-scope' of ACTOR-FLEET-ID (`forbidden'); a job
+already terminal (`job-terminal', with its state and disposition); and any
+runtime from `fleet-core-external-job-live-runtimes' (`runtime-not-stopped':
+that operator owns the row; message it).
+
+ACTION-ID keys the call under ACTOR (`fleet-store-with-action'): the same
+key and arguments return the recorded result with `:replayed t' and append
+nothing.  Appends one non-actionable `external-job' event in the job's
+fleet naming the previous and new state, the reason and the settling actor.
+Returns (:ok t :job-id :task-id :fleet-id :state :previous-state :settled-by
+:event-id)."
+  (unless (member state fleet-core-terminal-job-states)
+    (fleet-fail 'invalid-job "Settle needs a terminal state" :state state :allowed fleet-core-terminal-job-states))
+  (unless (and (stringp reason) (not (string-blank-p reason)))
+    (fleet-fail 'invalid-request "A settle reason is required: say how you know the job's outcome" :job-id job-id))
+  (unless (and (stringp actor) (not (string-blank-p actor)))
+    (fleet-fail 'invalid-request "Settle needs an actor" :job-id job-id))
+  (fleet-store-with-action store actor action-id (list :op "external-job-settle" :job-id job-id :state state :reason reason)
+    (let* ((job (or (and job-id (fleet-store-get store "external_jobs" job-id))
+                    (fleet-fail 'no-such-job "Unknown external job" :job-id job-id)))
+           (fid (plist-get job :fleet-id)) (tid (plist-get job :task-id))
+           (previous (plist-get job :state)))
+      (when (and actor-fleet-id (not (member fid (fleet-core-external-job-scope store actor-fleet-id))))
+        (fleet-fail 'forbidden "External job is not in your fleet or one of your lieutenants' fleets" :job-id job-id))
+      (when (member previous fleet-core-terminal-job-states)
+        (fleet-fail 'job-terminal "External job is already terminal; nothing to settle"
+                    :job-id job-id :state previous :disposition (plist-get job :disposition)))
+      (when-let* ((live (fleet-core-external-job-live-runtimes store job)))
+        (fleet-fail 'runtime-not-stopped "The registering task still has a runtime that is not proven stopped; it owns this job — message its operator to mark the job terminal"
+                    :job-id job-id :task-id tid
+                    :runtimes (mapcar (lambda (rt) (list :runtime-id (plist-get rt :id) :lifecycle (plist-get rt :lifecycle))) live)))
+      (let ((disposition (format "settled by %s: %s" actor reason)))
+        (fleet-store-transaction store
+          (fleet-store-update store "external_jobs" job-id (fleet-store-touch (list :state state :disposition disposition)))
+          (let ((event-id (fleet-store-append-event
+                           store :fleet-id fid :task-id tid :runtime-id actor-runtime-id :kind "external-job" :actor actor
+                           :payload (list :job-id job-id :state state :previous-state previous
+                                          :system (plist-get job :system) :job-ref (plist-get job :job-ref)
+                                          :reason reason :previous-disposition (plist-get job :disposition)
+                                          :registrant-runtime-id (plist-get job :runtime-id)
+                                          :settled-by actor :settled-by-fleet actor-fleet-id :settled-by-runtime actor-runtime-id))))
+            (list :ok t :job-id job-id :task-id tid :fleet-id fid :state state :previous-state previous
+                  :settled-by actor :event-id event-id)))))))
+
 (defun fleet-core-expire-waits (store)
   "Emit one wait-deadline-expired event per paused task whose deadline passed.
 Return the count of emitted events."
@@ -1391,6 +1470,11 @@ A lieutenant's done task still owed a report upstream carries
                                                                          :parent-fleet-id (plist-get r :parent-fleet-id) :child-fleet-id (plist-get r :child-fleet-id)
                                                                          :created-at (plist-get r :created-at)))
                                                        (plist-get f :open-requests))
+                                ;; Archived tasks' jobs too: what `fleet_external_job_settle' may close.
+                                :open-external-jobs (mapcar (lambda (j) (list :id (plist-get j :id) :task-id (plist-get j :task-id) :task (plist-get j :task-name)
+                                                                              :task-lifecycle (plist-get j :task-lifecycle) :system (plist-get j :system)
+                                                                              :job-ref (plist-get j :job-ref) :state (plist-get j :state)))
+                                                            (plist-get f :open-external-jobs))
                                 :tasks (mapcar (lambda (task)
                                                  (list :id (plist-get task :id) :name (plist-get task :name) :kind (plist-get task :kind)
                                                        :lifecycle (plist-get task :lifecycle) :phase (plist-get task :phase) :detail (plist-get task :detail)

@@ -1101,6 +1101,151 @@ partial write and no success event."
           (should (equal "own-choice" (plist-get r :job-id)))
           (should (equal t2 (plist-get (fleet-store-get store "external_jobs" "own-choice") :task-id))))))))
 
+(defun fleet-core-test-stop-runtime (store rt)
+  "Stop runtime RT through the verified stop path; return its callback result."
+  (let (done)
+    (fleet-core-stop-runtime store rt :reason "test" :callback (lambda (r) (setq done r)))
+    (fleet-test-wait-for (lambda () done) 10)))
+
+(defun fleet-core-test-open-jobs (store fleet-ids)
+  "Open (running/unknown) external jobs in FLEET-IDS, counted as `fleet-park' counts them."
+  (apply #'fleet-store-scalar store
+         (format "SELECT COUNT(*) FROM external_jobs WHERE fleet_id IN (%s) AND state IN ('running','unknown')"
+                 (string-join (make-list (length fleet-ids) "?") ","))
+         fleet-ids))
+
+(defun fleet-core-test-task-jobs (store fleet-id task-id)
+  "Ids of TASK-ID's `:external-jobs' in FLEET-ID's snapshot."
+  (mapcar (lambda (j) (plist-get j :id))
+          (plist-get (cl-find task-id (plist-get (car (plist-get (fleet-store-snapshot store fleet-id) :fleets)) :tasks)
+                              :key (lambda (tk) (plist-get tk :id)) :test #'equal)
+                     :external-jobs)))
+
+(ert-deftest fleet-core-external-job-settle-closes-orphans-within-scope-only ()
+  "A job left running by a task whose runtime is gone stayed open forever:
+only the registering runtime could write it.  A commander may now settle it
+\(own fleet, and a root its lieutenants'), or the owner anywhere, once no
+runtime of that task is unproven-stopped.  Refusals change nothing and
+append nothing; the same key replays; the event names actor and reason; the
+job leaves the park count and the snapshot."
+  (fleet-test-with-fakes
+    (let* ((rid (fleet-core-test-fleet store "workshop"))
+           (lid (plist-get (fleet-core-create-fleet store "frontend" :parent-id rid :charter "UI") :id))
+           (sid (plist-get (fleet-core-create-fleet store "backend" :parent-id rid :charter "data") :id))
+           (other (fleet-core-test-fleet store "other"))
+           (root (fleet-core-actor-commander rid)) (lt (fleet-core-actor-commander lid)) (sib (fleet-core-actor-commander sid))
+           (tl (plist-get (fleet-core-test-study store lid "nav") :id))
+           (tr (plist-get (fleet-core-test-study store rid "core") :id))
+           (ts (plist-get (fleet-core-test-study store sid "api") :id)))
+      (fleet-core-test-start store tl) (fleet-core-test-start store tr) (fleet-core-test-start store ts)
+      (let* ((rtl (fleet-core-test-runtime store tl)) (rtr (fleet-core-test-runtime store tr)) (rts (fleet-core-test-runtime store ts))
+             (job (lambda (rt ref) (plist-get (fleet-core-external-job store :runtime-id rt :system "ci" :job-ref ref :state "running" :disposition "watching") :job-id)))
+             (jl (funcall job rtl "run/nav")) (jr (funcall job rtr "run/core")) (js (funcall job rts "run/api"))
+             (settles (lambda () (fleet-store-scalar store "SELECT COUNT(*) FROM events WHERE kind = 'external-job' AND payload LIKE '%settled-by%'")))
+             (settle (lambda (actor fid jid &rest args)
+                       (apply #'fleet-core-external-job-settle store :job-id jid :actor actor :actor-fleet-id fid
+                              :actor-runtime-id (and fid (format "rt-%s" fid))
+                              (append args (list :state "completed" :reason "CI page shows green"))))))
+        (should (= 3 (fleet-core-test-open-jobs store (list rid lid sid))))
+        ;; Argument refusals, before anything is looked up.
+        (fleet-test-should-fail 'invalid-job (fleet-core-external-job-settle store :job-id jl :state "running" :reason "r" :actor root :actor-fleet-id rid))
+        (fleet-test-should-fail 'invalid-job (fleet-core-external-job-settle store :job-id jl :state "abandoned" :reason "r" :actor root :actor-fleet-id rid))
+        (fleet-test-should-fail 'invalid-request (fleet-core-external-job-settle store :job-id jl :state "failed" :reason "  " :actor root :actor-fleet-id rid))
+        (fleet-test-should-fail 'no-such-job (fleet-core-external-job-settle store :job-id "nope" :state "failed" :reason "r" :actor root :actor-fleet-id rid))
+        ;; Out of scope: an unrelated root, a lieutenant reaching its parent or sibling.
+        (dolist (c (list (list (fleet-core-actor-commander other) other jl) (list lt lid jr) (list lt lid js) (list sib sid jl)))
+          (let ((err (fleet-test-should-fail 'forbidden (funcall settle (nth 0 c) (nth 1 c) (nth 2 c)))))
+            (should (equal (nth 2 c) (plist-get (fleet-error-evidence err) :job-id)))))
+        ;; In scope but the registrant is live: it owns the job.
+        (let* ((err (fleet-test-should-fail 'runtime-not-stopped (funcall settle root rid jl)))
+               (ev (fleet-error-evidence err)))
+          (should (equal tl (plist-get ev :task-id)))
+          (should (equal (list (list :runtime-id rtl :lifecycle "ready")) (plist-get ev :runtimes))))
+        (should (equal "running" (plist-get (fleet-store-get store "external_jobs" jl) :state)))
+        (should (= 0 (funcall settles)))
+        (should (equal (list jl) (fleet-core-test-task-jobs store lid tl)))
+        ;; The registrant is stopped and its task closed (archived): the task is
+        ;; gone from the snapshot's tasks, but its job is still listed open.
+        (should (equal "stopped" (plist-get (fleet-core-test-stop-runtime store rtl) :lifecycle)))
+        (fleet-core-close-task store tl :reason "operator gave up")
+        (should-not (fleet-core-test-task-jobs store lid tl))
+        (let ((open (plist-get (car (plist-get (fleet-core--compact-snapshot (fleet-store-snapshot store lid)) :fleets)) :open-external-jobs)))
+          (should (equal (list (list :id jl :task-id tl :task "nav" :task-lifecycle "archived" :system "ci" :job-ref "run/nav" :state "running")) open)))
+        ;; The root commander settles its lieutenant's orphan.
+        (let ((r (funcall settle root rid jl :action-id "k1")))
+          (should (eq t (plist-get r :ok)))
+          (should (equal lid (plist-get r :fleet-id)))
+          (should (equal "running" (plist-get r :previous-state)))
+          (should (equal root (plist-get r :settled-by)))
+          (let ((row (fleet-store-get store "external_jobs" jl)))
+            (should (equal "completed" (plist-get row :state)))
+            (should (equal (format "settled by %s: CI page shows green" root) (plist-get row :disposition)))
+            (should (equal rtl (plist-get row :runtime-id))))
+          (let* ((ev (fleet-store-query1 store "SELECT * FROM events WHERE id = ?" (plist-get r :event-id)))
+                 (p (fleet-store-unjson (plist-get ev :payload))))
+            (should (equal "external-job" (plist-get ev :kind)))
+            (should (equal lid (plist-get ev :fleet-id)))
+            (should (equal tl (plist-get ev :task-id)))
+            (should (equal root (plist-get ev :actor)))
+            (should (eql 0 (plist-get ev :actionable)))
+            (should (equal jl (plist-get p :job-id)))
+            (should (equal "completed" (plist-get p :state)))
+            (should (equal "running" (plist-get p :previous-state)))
+            (should (equal "CI page shows green" (plist-get p :reason)))
+            (should (equal "watching" (plist-get p :previous-disposition)))
+            (should (equal root (plist-get p :settled-by)))
+            (should (equal rid (plist-get p :settled-by-fleet)))
+            (should (equal (format "rt-%s" rid) (plist-get p :settled-by-runtime)))
+            (should (equal rtl (plist-get p :registrant-runtime-id))))
+          ;; Same key, same arguments: the recorded result, no second event.
+          (let ((again (funcall settle root rid jl :action-id "k1")))
+            (should (eq t (plist-get again :replayed)))
+            (should (equal (plist-get r :event-id) (plist-get again :event-id))))
+          (should (= 1 (funcall settles)))
+          ;; Same key, other arguments; a fresh key on a terminal job: refused.
+          (fleet-test-should-fail 'action-payload-mismatch
+            (fleet-core-external-job-settle store :job-id jl :state "failed" :reason "changed my mind" :actor root :actor-fleet-id rid :action-id "k1"))
+          (let ((err (fleet-test-should-fail 'job-terminal (funcall settle root rid jl :action-id "k2"))))
+            (should (equal "completed" (plist-get (fleet-error-evidence err) :state))))
+          (should (= 1 (funcall settles))))
+        ;; It left the park count and the lieutenant's snapshot.
+        (should (= 2 (fleet-core-test-open-jobs store (list rid lid sid))))
+        (should-not (plist-get (car (plist-get (fleet-store-snapshot store lid) :fleets)) :open-external-jobs))
+        (should (equal (list jr) (fleet-core-test-task-jobs store rid tr)))
+        ;; A lieutenant settles its own fleet's job.
+        (fleet-core-test-stop-runtime store rts)
+        (should (equal sib (plist-get (funcall settle sib sid js) :settled-by)))
+        (should (equal "completed" (plist-get (fleet-store-get store "external_jobs" js) :state)))
+        ;; A retasked task's new runtime inherits its jobs: the registrant being
+        ;; stopped is not enough, nor is a current runtime that is only `lost'.
+        (fleet-test-wait-for (lambda () (null (fleet-eca-conn-turn (fleet-eca-conn rtr)))) 5)
+        (fleet-core-task-status store :runtime-id rtr :phase "failed" :detail "gave up")
+        (fleet-test-wait-op store (plist-get (fleet-core-retask store tr "Retry with a different approach, please." :note "retry") :operation-id))
+        (should (equal "stopped" (plist-get (fleet-store-get store "runtimes" rtr) :lifecycle)))
+        (fleet-core-test-start store tr)
+        (let ((rtr2 (fleet-core-test-runtime store tr)))
+          (should-not (equal rtr rtr2))
+          (let ((err (fleet-test-should-fail 'runtime-not-stopped (funcall settle root rid jr))))
+            (should (equal (list (list :runtime-id rtr2 :lifecycle "ready")) (plist-get (fleet-error-evidence err) :runtimes))))
+          (fleet-store-transaction store
+            (fleet-store-update store "runtimes" rtr2 (fleet-store-touch (list :lifecycle "lost"))))
+          (fleet-test-should-fail 'runtime-not-stopped (funcall settle root rid jr))
+          (should (equal "running" (plist-get (fleet-store-get store "external_jobs" jr) :state)))
+          (should (= 2 (funcall settles)))
+          ;; The owner, once the runtime is proven stopped: no fleet scope, recorded as human.
+          (fleet-core-test-stop-runtime store rtr2)
+          (let* ((r (fleet-core-external-job-settle store :job-id jr :state "cancelled" :reason "abandoned with the retask" :actor fleet-core-actor-human))
+                 (ev (fleet-store-query1 store "SELECT * FROM events WHERE id = ?" (plist-get r :event-id)))
+                 (p (fleet-store-unjson (plist-get ev :payload))))
+            (should (equal "cancelled" (plist-get (fleet-store-get store "external_jobs" jr) :state)))
+            (should (equal "settled by human: abandoned with the retask" (plist-get (fleet-store-get store "external_jobs" jr) :disposition)))
+            (should (equal "human" (plist-get ev :actor)))
+            (should (equal "human" (plist-get p :settled-by)))
+            (should-not (plist-get p :settled-by-fleet))
+            (should-not (plist-get ev :runtime-id))))
+        (should (= 0 (fleet-core-test-open-jobs store (list rid lid sid))))
+        (should (= 3 (funcall settles)))))))
+
 (ert-deftest fleet-core-operator-roots-cover-task-dir-repo-and-worktree ()
   "Rehearsal 1 bug E: ECA forces approval for paths outside its workspace
 roots, so the roots must cover the task dir (progress/report), the studied
@@ -1812,7 +1957,8 @@ anything is stopped; \"default\" returns to the configured default."
 
 ;; A doctrine regression, not mechanical enforcement.  Fleet cannot stop an operator
 ;; from parking on a child session that will never write its job row (design note 22:
-;; `fleet_external_job' is the only writer of `external_jobs'), so the canonical prompts
+;; while the registering runtime lives, its `fleet_external_job' is the only writer of
+;; its `external_jobs' row; settling waits for that runtime to be gone), so the canonical prompts
 ;; have to carry the rule.  The matches are short distinctive phrases, not paragraphs, so
 ;; ordinary editing of the prompts does not break this test.
 (ert-deftest fleet-core-prompts-forbid-waiting-on-spawned-children ()

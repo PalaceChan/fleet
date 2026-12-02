@@ -102,10 +102,13 @@ Source: [`fleet-core.el`](../lisp/fleet-core.el), [`fleet-rpc.el`](../lisp/fleet
   the row's `state` is the operator's own claim: the 2026-09-19 incident's job still read `running` when
   the wait was declared, so the terminal-job return would not have caught it; the watchdog would have.
   **Close with (if wanted):** require registration before a wait names a job, as doctrine already says.
-- **A registered job with no writer:** the complementary gap, and the one that bites. `fleet-core-external-job`
-  is the only mutation path for `external_jobs` (`lisp/fleet-core.el` ~927–951, exposed at
-  `lisp/fleet-rpc.el` ~420–424) and only an operator calls it, so a job's `state` is that operator's claim
-  and nothing outside Fleet can change it. A `completion_source` describing a push Fleet cannot observe —
+- **A registered job with no writer:** the complementary gap, and the one that bites. While the
+  registering task has a runtime not proven stopped, `fleet-core-external-job` (exposed as
+  `fleet_external_job`) is the only mutation path for its `external_jobs` row and only that operator calls
+  it, so a job's `state` is the operator's claim and nothing outside Fleet can change it.
+  (`fleet-core-external-job-settle` — `fleet_external_job_settle`, `M-x fleet-external-job-settle` — closes
+  a row only after every runtime of the task is proven stopped; design note 24. It settles orphans and is
+  not a completion path for a live operator's wait.) A `completion_source` describing a push Fleet cannot observe —
   on 2026-09-20 a spawned child session that "auto-announces into coordinator session" — is therefore not a
   completion path: registration succeeded and the id was valid, so neither the `job_id` check nor the
   terminal-job return applies, and the declared wait could only end at its deadline

@@ -144,6 +144,7 @@ systemd-owned process; **Emacs** owns state, scheduling and the dashboard.
 | `fleet-new` | Create a named fleet and its commander, or resume/visit an existing one. A live commander is visited, never duplicated. A parked fleet asks *resume* vs *visit only*. |
 | `fleet-park` | Stop every operator of a root fleet **and its lieutenants** with verified service evidence; keep the commanders and all durable work. Confirms with live-operator/tool/external-job counts across the whole fleet. |
 | `fleet-task-close` | Archive one task on your authority, without the teardown evidence gate: failed or abandoned work, or done work that can no longer be verified. Needs a reason, a stopped operator (park first) and, for change tasks, an already-removed worktree. Nothing is deleted. |
+| `fleet-external-job-settle` | Close an external job left `running`/`unknown` by a task that can no longer update it (torn down, closed, operator stopped): pick the job (fleet/task, system, job-ref), a terminal state (`cancelled` for abandoned work) and a reason saying how you know. Refused while any runtime of that task is not proven stopped. Fleet only records it; nothing external is stopped. Commanders have the same power as `fleet_external_job_settle` (own fleet; a root also its lieutenants'). |
 | `fleet-destroy` | Retire an **empty** fleet (all tasks archived, no lieutenants, no open requests): archive-move its artifact tree and release the name. Lieutenants retire one by one (`root/child`) before their root. No dashboard key, no commander tool. |
 | `fleet-watch-start` / `fleet-watch-stop` | Enable / pause automatic commander wakes for a fleet. Pausing never stops processes or event recording. |
 | `fleet-doctor` | Partial dependency probe; ownership/storage/runtime diagnostics when the store is already open. Does not start the supervisor. |
@@ -294,7 +295,8 @@ Tear down every task (or `M-x fleet-task-close` the ones teardown will never adm
   failing is never resent. Missing output or usage does not establish zero external effects or zero cost.
 - **stale owner**: another Emacs (or a crashed one) holds `owner.json`. If that Emacs is truly gone, Fleet
   takes over automatically (pid + start time are checked); if it is alive, act there.
-- **external jobs**: park lists them; Fleet cannot stop what it did not start.
+- **external jobs**: park lists them; Fleet cannot stop what it did not start. One left open by a task
+  that is gone is closed with `M-x fleet-external-job-settle` (or by its commander), with a reason.
 
 Evidence lives in `~/.local/share/fleet/fleets/<uuid>/…/runs/<runtime>/{launch.json,transcript.jsonl}`,
 the `operations` table (`fleet-doctor`), and `journalctl --user -u fleet-eca-<uuid>.service`. For a
