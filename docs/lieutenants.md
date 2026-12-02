@@ -253,6 +253,11 @@ requests. A settled request is evidence for the commander to verify, not user ac
   **actionable** event (the resolver is not that fleet's own commander, so its supervisor still has to
   deliver): the lieutenant is woken, reads the answer from the payload, `fleet_message_send`s it to its
   operator and acknowledges. Recording and delivery stay separate facts; the tool result says so.
+- **Orphaned external jobs.** `fleet_external_job_settle` uses the same hierarchy: a lieutenant settles
+  jobs in its own fleet, the root commander also in its lieutenants' fleets
+  (`fleet-core-external-job-scope`), and a sibling or unrelated root is `forbidden`. Either way it is
+  admitted only once every runtime of the registering task is proven stopped; the event is recorded in
+  the job's fleet and is not actionable (design note 24).
 - **Long context.** Handoff timing is the supervisor's judgement, for roots and lieutenants alike; a
   lieutenant writes `context.md`, reports `progress` "ready to be replaced", and the commander calls
   `fleet_lieutenant_replace`. Fleet has per-turn usage but no window size, so it gives no number yet

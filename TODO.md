@@ -317,8 +317,9 @@ reprioritizes it. An easy label is not a reason to implement unsolicited UI or p
   - **Residual after the 2026-09-20 incident (design note 22):** what shipped is doctrine — the operator
     and ops prompts forbid waiting on a spawned child's auto-announcement and require bounded same-turn
     collection followed by a terminal `fleet_external_job` update, else `blocked` — plus the owner's
-    opt-in wait watchdog as an alarm. Neither is a completion path: `fleet_external_job` remains the only
-    writer of `external_jobs`, so a registered child job's `running` is the operator's claim and nothing
+    opt-in wait watchdog as an alarm. Neither is a completion path: while the operator lives,
+    `fleet_external_job` remains the only writer of its `external_jobs` row (settling — design note 24 —
+    waits for the task's runtime to be gone), so a registered child job's `running` is the operator's claim and nothing
     external updates it ([registered job with no writer](docs/known-gaps.md#authority-and-interface)).
   - **Done if selected:** first decide who owns the callback — plausibly the child system, which knows
     when its session ends, not Fleet — and only then, if it is Fleet's, design the identity, lifecycle,

@@ -292,5 +292,45 @@ lieutenant row parks the root."
         ;; no new eca chat buffer was created
         (should-not (cl-some (lambda (b) (and (not (memq b before)) (string-prefix-p "*eca:" (buffer-name b)))) (buffer-list)))))))
 
+(ert-deftest fleet-external-job-settle-command-is-the-owners-path ()
+  "`M-x fleet-external-job-settle' offers only open jobs whose task has no
+runtime left unproven-stopped, settles with the owner (`human') as actor
+through the core, and turns the core's refusals into user errors with nothing
+written."
+  (fleet-sup-test-with
+    (let* ((fid (fleet-core-test-fleet store "workshop"))
+           (t1 (plist-get (fleet-core-test-study store fid "gone") :id))
+           (t2 (plist-get (fleet-core-test-study store fid "live") :id)))
+      (fleet-core-test-start store t1) (fleet-core-test-start store t2)
+      (let* ((rt1 (fleet-core-test-runtime store t1)) (rt2 (fleet-core-test-runtime store t2))
+             (j1 (plist-get (fleet-core-external-job store :runtime-id rt1 :system "ci" :job-ref "run/1" :state "unknown") :job-id))
+             (j2 (plist-get (fleet-core-external-job store :runtime-id rt2 :system "ci" :job-ref "run/2" :state "running") :job-id))
+             offered)
+        (fleet-core-test-stop-runtime store rt1)
+        ;; The picker offers the orphan only, labelled with fleet/task/system/job-ref.
+        (cl-letf (((symbol-function 'completing-read)
+                   (lambda (_prompt coll &rest _) (setq offered (mapcar #'car coll)) (car (car coll)))))
+          (should (equal j1 (plist-get (fleet--read-settleable-job store) :id))))
+        (should (= 1 (length offered)))
+        (should (string-match-p "workshop/gone  ci run/1" (car offered)))
+        ;; The live task's job is refused, unchanged.
+        (should-error (fleet-external-job-settle j2 "cancelled" "looks dead") :type 'user-error)
+        (should (equal "running" (plist-get (fleet-store-get store "external_jobs" j2) :state)))
+        (should-error (fleet-external-job-settle j1 "running" "no") :type 'user-error)
+        (should-error (fleet-external-job-settle j1 "failed" "") :type 'user-error)
+        (should (= 0 (fleet-store-scalar store "SELECT COUNT(*) FROM events WHERE kind = 'external-job' AND payload LIKE '%settled-by%'")))
+        ;; The orphan settles on the owner's authority.
+        (let ((r (fleet-external-job-settle j1 "failed" "CI history shows the run failed")))
+          (should (equal "human" (plist-get r :settled-by)))
+          (should (equal "unknown" (plist-get r :previous-state))))
+        (let ((row (fleet-store-get store "external_jobs" j1)))
+          (should (equal "failed" (plist-get row :state)))
+          (should (equal "settled by human: CI history shows the run failed" (plist-get row :disposition))))
+        (let ((ev (fleet-store-query1 store "SELECT * FROM events WHERE kind = 'external-job' AND payload LIKE '%settled-by%'")))
+          (should (equal "human" (plist-get ev :actor)))
+          (should (equal "CI history shows the run failed" (plist-get (fleet-store-unjson (plist-get ev :payload)) :reason))))
+        ;; Nothing left to offer.
+        (should-error (fleet--read-settleable-job store) :type 'user-error)))))
+
 (provide 'fleet-dashboard-tests)
 ;;; fleet-dashboard-tests.el ends here

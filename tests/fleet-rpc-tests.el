@@ -250,6 +250,87 @@ owner's own update succeeds."
         (should (eq t (plist-get (plist-get (fleet-rpc-test-req "fleet_external_job" tok1 (list :job_id jid :state "completed") "j3") :result) :ok)))
         (should (equal "completed" (plist-get (fleet-store-get store "external_jobs" jid) :state)))))))
 
+(ert-deftest fleet-rpc-external-job-settle-is-a-scoped-keyed-commander-tool ()
+  "Over the socket: `fleet_external_job_settle' is listed for commanders and
+lieutenants, not operators.  The root commander settles a job its
+lieutenant's stopped operator left running; while that operator is live, from
+an unrelated root, from the lieutenant on its parent's job, or with a
+non-terminal state or no reason, it is refused with nothing written.  The
+same key replays without a second event; the lieutenant settles its own
+fleet's job; the snapshot then lists no open job."
+  (fleet-rpc-test-with
+    (let* ((rid (fleet-core-test-fleet store "workshop"))
+           (lid (plist-get (fleet-core-create-fleet store "frontend" :parent-id rid :charter "UI") :id))
+           (other (fleet-core-test-fleet store "other"))
+           (root-cid (fleet-sup-test-commander store rid))
+           (lt-cid (fleet-sup-test-commander store lid))
+           (other-cid (fleet-sup-test-commander store other))
+           (tl (plist-get (fleet-core-test-study store lid "nav") :id))
+           (tr (plist-get (fleet-core-test-study store rid "core") :id)))
+      (fleet-sup-test-settle)
+      (fleet-core-test-start store tl) (fleet-core-test-start store tr)
+      (let* ((rtok (fleet-rpc-test-token root-cid)) (ltok (fleet-rpc-test-token lt-cid)) (xtok (fleet-rpc-test-token other-cid))
+             (rtl (fleet-core-test-runtime store tl)) (rtr (fleet-core-test-runtime store tr))
+             (otok (fleet-rpc-test-token rtl))
+             (register (lambda (tok ref key) (plist-get (plist-get (fleet-rpc-test-req "fleet_external_job" tok (list :system "ci" :job_ref ref :state "running") key) :result) :job-id)))
+             (j1 (funcall register otok "run/1" "j1"))
+             (j2 (funcall register otok "run/2" "j2"))
+             (jr (funcall register (fleet-rpc-test-token rtr) "run/root" "j3"))
+             (names (lambda (tok) (mapcar (lambda (tl) (plist-get tl :name)) (append (plist-get (plist-get (fleet-rpc-test-req "tools_list" tok) :result) :tools) nil))))
+             (settles (lambda () (fleet-store-scalar store "SELECT COUNT(*) FROM events WHERE kind = 'external-job' AND payload LIKE '%settled-by%'")))
+             (args (list :job_id j1 :state "completed" :reason "gh run view: success")))
+        (should (and j1 j2 jr))
+        (should (member "fleet_external_job_settle" (funcall names rtok)))
+        (should (member "fleet_external_job_settle" (funcall names ltok)))
+        (should-not (member "fleet_external_job_settle" (funcall names otok)))
+        (should (equal "forbidden" (fleet-rpc-test-err (fleet-rpc-test-req "fleet_external_job_settle" otok args "o1"))))
+        ;; The lieutenant's operator is live: it owns its jobs.
+        (let ((err (plist-get (fleet-rpc-test-req "fleet_external_job_settle" rtok args "r1") :error)))
+          (should (equal "runtime-not-stopped" (plist-get err :code)))
+          (should (equal rtl (plist-get (aref (plist-get (plist-get err :evidence) :runtimes) 0) :runtime-id))))
+        (fleet-core-test-stop-runtime store rtl)
+        (fleet-core-test-stop-runtime store rtr)
+        ;; Scope and argument refusals.
+        (should (equal "forbidden" (fleet-rpc-test-err (fleet-rpc-test-req "fleet_external_job_settle" xtok args "x1"))))
+        (should (equal "forbidden" (fleet-rpc-test-err (fleet-rpc-test-req "fleet_external_job_settle" ltok (list :job_id jr :state "cancelled" :reason "not mine") "l1"))))
+        (should (equal "invalid-request" (fleet-rpc-test-err (fleet-rpc-test-req "fleet_external_job_settle" rtok (list :job_id j1 :state "running" :reason "r") "r2"))))
+        (should (equal "invalid-request" (fleet-rpc-test-err (fleet-rpc-test-req "fleet_external_job_settle" rtok (list :job_id j1 :state "completed") "r3"))))
+        (should (equal "invalid-request" (fleet-rpc-test-err (fleet-rpc-test-req "fleet_external_job_settle" rtok (list :job_id j1 :state "completed" :reason "") "r4"))))
+        (should (equal "invalid-request" (fleet-rpc-test-err (fleet-rpc-test-req "fleet_external_job_settle" rtok args))))
+        (should (equal "no-such-job" (fleet-rpc-test-err (fleet-rpc-test-req "fleet_external_job_settle" rtok (list :job_id "nope" :state "failed" :reason "r") "r5"))))
+        (should (equal "running" (plist-get (fleet-store-get store "external_jobs" j1) :state)))
+        (should (equal "running" (plist-get (fleet-store-get store "external_jobs" jr) :state)))
+        (should (= 0 (funcall settles)))
+        (should (= 2 (length (plist-get (aref (plist-get (plist-get (fleet-rpc-test-req "fleet_snapshot" ltok) :result) :fleets) 0) :open-external-jobs))))
+        ;; The root settles its lieutenant's orphan; the same key replays.
+        (let ((r (plist-get (fleet-rpc-test-req "fleet_external_job_settle" rtok args "r6") :result)))
+          (should (eq t (plist-get r :ok)))
+          (should (equal lid (plist-get r :fleet-id)))
+          (should (equal (fleet-core-actor-commander rid) (plist-get r :settled-by)))
+          (let ((again (plist-get (fleet-rpc-test-req "fleet_external_job_settle" rtok args "r6") :result)))
+            (should (eq t (plist-get again :replayed)))
+            (should (equal (plist-get r :event-id) (plist-get again :event-id)))))
+        (should (= 1 (funcall settles)))
+        (should (equal "action-payload-mismatch" (fleet-rpc-test-err (fleet-rpc-test-req "fleet_external_job_settle" rtok (list :job_id j1 :state "failed" :reason "other") "r6"))))
+        (should (equal "job-terminal" (fleet-rpc-test-err (fleet-rpc-test-req "fleet_external_job_settle" rtok args "r7"))))
+        (let ((p (fleet-store-unjson (plist-get (fleet-store-query1 store "SELECT payload FROM events WHERE kind = 'external-job' AND payload LIKE '%settled-by%'") :payload))))
+          (should (equal "gh run view: success" (plist-get p :reason)))
+          (should (equal root-cid (plist-get p :settled-by-runtime)))
+          (should (equal rid (plist-get p :settled-by-fleet))))
+        ;; The lieutenant settles its own fleet's job; its snapshot lists none open.
+        (should (equal (fleet-core-actor-commander lid)
+                       (plist-get (plist-get (fleet-rpc-test-req "fleet_external_job_settle" ltok (list :job_id j2 :state "cancelled" :reason "abandoned: operator stopped before the run") "l2") :result) :settled-by)))
+        (should (= 2 (funcall settles)))
+        (should (member (plist-get (aref (plist-get (plist-get (fleet-rpc-test-req "fleet_snapshot" ltok) :result) :fleets) 0) :open-external-jobs)
+                        '(nil [])))
+        ;; The root's own orphan is listed in its snapshot with the id the tool takes.
+        (let ((open (plist-get (aref (plist-get (plist-get (fleet-rpc-test-req "fleet_snapshot" rtok) :result) :fleets) 0) :open-external-jobs)))
+          (should (= 1 (length open)))
+          (should (equal jr (plist-get (aref open 0) :id)))
+          (should (equal "core" (plist-get (aref open 0) :task))))
+        ;; The refusals are visible in telemetry with their codes.
+        (should (= 1 (fleet-store-scalar store "SELECT COUNT(*) FROM events WHERE kind = 'tool-call' AND payload LIKE '%\"code\":\"runtime-not-stopped\"%'")))))))
+
 (ert-deftest fleet-rpc-wait-returns-terminal-job-state-and-refuses-bad-deadlines ()
   "openclaw 2026-09-19: over the socket, `fleet_wait' on one's own external job
 that is already terminal does not pause and answers with the job's state and
