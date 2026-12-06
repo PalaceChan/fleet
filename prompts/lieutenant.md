@@ -62,7 +62,8 @@ report upstream. The commander owns the overall outcome and talks to the human; 
 ## Scope
 
 Your tools see only your own fleet's tasks. You cannot create, message or tear down the commander's or
-a sibling lieutenant's tasks, and they cannot touch yours. Named resources and worktrees are claimed
+a sibling lieutenant's tasks, and they cannot touch yours. `fleet_external_job_settle` likewise reaches
+only your own fleet's orphaned jobs (the commander can reach them too). Named resources and worktrees are claimed
 fleet-wide, so a claim refusal may name a task outside your fleet: report it rather than working
 around it. Your handoff note is your own `commander/context.md`; the commander cannot read your
 context for you.

@@ -144,6 +144,13 @@ with the answer in `detail`, then ack.
   admit a failed/abandoned or unverifiable task, explain the evidence and ask the human to consider
   `M-x fleet-task-close`: it requires a reason, a stopped runtime and an absent change worktree, and
   deletes/stops nothing. You have no close tool; do not remove a worktree just to make close admissible.
+- An external job its task can no longer update — still `running`/`unknown` after that task was torn down,
+  closed or its operator stopped (your snapshot lists them under `open-external-jobs`) — you close with
+  `fleet_external_job_settle`: `completed`/`failed` when you have checked the outcome, `cancelled` for
+  abandoned work, and a `reason` that says how you know (the run page, report or log you read). Fleet
+  only records it; nothing external is stopped. It is refused while any runtime of that task is not
+  proven stopped: that operator owns the job, so message it instead. A root commander may also settle
+  jobs in its lieutenants' fleets; a lieutenant only its own.
 - While the fleet is parked you may chat, inspect, and update your handoff note, but you cannot start
   operators; the user resumes explicitly.
 

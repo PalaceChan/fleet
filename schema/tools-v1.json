@@ -5,7 +5,7 @@
     {
       "name": "fleet_snapshot",
       "roles": ["commander", "lieutenant", "operator"],
-      "description": "Coherent snapshot of your fleet (commander) or your own task (operator): lifecycle, phases, runtimes, pending operations, artifacts, open decisions, attention items, and the snapshot revision.",
+      "description": "Coherent snapshot of your fleet (commander) or your own task (operator): lifecycle, phases, runtimes, pending operations, artifacts, open decisions, attention items, open external jobs (commander: the fleet's running/unknown jobs, torn-down tasks' included), and the snapshot revision.",
       "inputSchema": {"type": "object", "properties": {"task_id": {"type": "string", "description": "Optional task id to scope the snapshot (commander only)."}}, "additionalProperties": false}
     },
     {
@@ -102,6 +102,12 @@
       "roles": ["operator"],
       "description": "Register or update an external job that may outlive you: system, identifier, state, completion source, deadline, cancel/continue policy.",
       "inputSchema": {"type": "object", "required": ["idempotency_key", "state"], "properties": {"idempotency_key": {"type": "string"}, "job_id": {"type": "string"}, "system": {"type": "string"}, "job_ref": {"type": "string"}, "state": {"type": "string", "enum": ["running", "completed", "failed", "cancelled", "unknown"]}, "completion_source": {"type": "string"}, "deadline": {"type": "string"}, "cancel_policy": {"type": "string"}, "disposition": {"type": "string"}}, "additionalProperties": false}
+    },
+    {
+      "name": "fleet_external_job_settle",
+      "roles": ["commander", "lieutenant"],
+      "description": "Close an orphaned external job: one still running/unknown whose registering task can no longer update it (torn down, closed, or its operator stopped). Sets the terminal state, stores \"settled by <you>: <reason>\" as the job's disposition, and records an external-job event naming you, the previous state and the reason. Scope: jobs in your own fleet; a root commander also reaches its lieutenants' fleets. Refusals, each with no effect: a runtime of the job's task (the registrant or a current one) is not proven stopped (runtime-not-stopped; that operator owns the job, so message it instead); the job is already completed/failed/cancelled (job-terminal, with its state); unknown job_id (no-such-job); job outside your scope (forbidden); a state other than completed/failed/cancelled, or a blank reason (invalid-request). Replaying the same idempotency_key with the same arguments returns the first result.",
+      "inputSchema": {"type": "object", "required": ["idempotency_key", "job_id", "state", "reason"], "properties": {"idempotency_key": {"type": "string"}, "job_id": {"type": "string", "description": "External job id, as listed under open-external-jobs in your fleet_snapshot (torn-down tasks' jobs included). A lieutenant's job ids come from that lieutenant or the user."}, "state": {"type": "string", "enum": ["completed", "failed", "cancelled"]}, "reason": {"type": "string", "description": "How you know the outcome (e.g. the run page or report you read), or why it is abandoned (use cancelled). Recorded on the job and the event."}}, "additionalProperties": false}
     },
     {
       "name": "fleet_events_pending",
