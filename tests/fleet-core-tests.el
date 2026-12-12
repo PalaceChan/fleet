@@ -550,6 +550,70 @@ them at commander start without any of its content being read or rewritten."
       ;; start of dependent refused until prerequisite verified done
       (fleet-test-should-fail 'dependency-unsatisfied (fleet-core-start-task store (plist-get t2 :id))))))
 
+(defun fleet-core-test-done-change-with-workspace-artifact (store tid)
+  "Start change task TID, commit `work.txt', report done with it as a verified artifact.
+Returns the worktree path."
+  (fleet-core-test-start store tid)
+  (let ((ws (plist-get (fleet-store-get store "tasks" tid) :workspace-path)))
+    (fleet-git-test-git ws "config" "user.email" "t@e") (fleet-git-test-git ws "config" "user.name" "T")
+    (fleet-git-test-commit ws "work.txt" "w\n" "work")
+    (fleet-core-task-status store :runtime-id (fleet-core-test-runtime store tid) :phase "done"
+                            :artifacts '((:kind "file" :rel-path "workspace/work.txt")))
+    (should (plist-get (fleet-core-artifact-verify store :artifact-id (plist-get (fleet-store-query1 store "SELECT id FROM artifacts WHERE task_id = ?" tid) :id)
+                                                   :actor "c" :accepted t)
+                       :verified))
+    ws))
+
+(ert-deftest fleet-core-dependency-satisfied-by-a-torn-down-change-prerequisite ()
+  "Live 2026-12-11: a change prerequisite verified and torn down kept its
+dependent refused `dependency-unsatisfied' forever, because teardown removed
+the worktree its `workspace/...' artifact had to be re-hashed in."
+  (fleet-test-with-fakes
+    (let* ((repo (fleet-git-test-repo "dep1"))
+           (fid (fleet-core-test-fleet store "fl"))
+           (pre (plist-get (fleet-core-create-task store fid :name "pre" :kind "change" :brief fleet-test-brief :repo repo :delivery "local-ready") :id))
+           (dep (plist-get (fleet-core-create-task store fid :name "dep" :kind "study" :brief fleet-test-brief :dependencies (list pre)) :id)))
+      (fleet-test-should-fail 'dependency-unsatisfied (fleet-core-start-task store dep))
+      (let ((ws (fleet-core-test-done-change-with-workspace-artifact store pre)))
+        (should (equal "done" (plist-get (fleet-test-wait-op store (plist-get (fleet-core-teardown-task store pre) :operation-id) 30) :state)))
+        (should-not (file-exists-p ws))
+        (should (equal "archived" (plist-get (fleet-store-get store "tasks" pre) :lifecycle)))
+        (should (equal "done" (plist-get (fleet-core-test-start store dep) :state)))
+        ;; the live predicate keeps its meaning: the digest went with the worktree
+        (let ((task (fleet-store-get store "tasks" pre)))
+          (should-not (fleet-core-task-verified-p store task))
+          (should (fleet-core-dependency-satisfied-p store task)))))))
+
+(ert-deftest fleet-core-dependency-is-not-satisfied-by-a-closed-prerequisite ()
+  "Close archives unverifiable work, so it never stands in for teardown's proof,
+even when every artifact row still says verified at the current revision."
+  (fleet-test-with-fakes
+    (let* ((repo (fleet-git-test-repo "dep2"))
+           (fid (fleet-core-test-fleet store "fl"))
+           (pre (plist-get (fleet-core-create-task store fid :name "pre" :kind "change" :brief fleet-test-brief :repo repo :delivery "local-ready") :id))
+           (stale (plist-get (fleet-core-test-study store fid "stale") :id))
+           (dep1 (plist-get (fleet-core-create-task store fid :name "dep1" :kind "study" :brief fleet-test-brief :dependencies (list pre)) :id))
+           (dep2 (plist-get (fleet-core-create-task store fid :name "dep2" :kind "study" :brief fleet-test-brief :dependencies (list stale)) :id)))
+      ;; verified change work whose worktree was removed by hand, then closed
+      (let ((ws (fleet-core-test-done-change-with-workspace-artifact store pre)))
+        (fleet-core-test-stop-runtime store (fleet-core-test-runtime store pre))
+        (fleet-git-test-git repo "worktree" "remove" "--force" ws)
+        (fleet-core-close-task store pre :reason "worktree removed by hand")
+        (let ((task (fleet-store-get store "tasks" pre)))
+          (should (equal "archived" (plist-get task :lifecycle)))
+          (should (equal "done" (plist-get task :phase)))
+          (should (eql 1 (plist-get (fleet-store-query1 store "SELECT verified FROM artifacts WHERE task_id = ?" pre) :verified)))
+          (should-not (fleet-core-dependency-satisfied-p store task)))
+        (fleet-test-should-fail 'dependency-unsatisfied (fleet-core-start-task store dep1)))
+      ;; done with an unverified artifact, then closed
+      (fleet-core-test-start store stale)
+      (fleet-core-task-status store :runtime-id (fleet-core-test-runtime store stale) :phase "done"
+                              :artifacts '((:kind "report" :rel-path "report.md")))
+      (fleet-core-test-stop-runtime store (fleet-core-test-runtime store stale))
+      (fleet-core-close-task store stale :reason "never verified")
+      (should (equal "archived" (plist-get (fleet-store-get store "tasks" stale) :lifecycle)))
+      (fleet-test-should-fail 'dependency-unsatisfied (fleet-core-start-task store dep2)))))
+
 (ert-deftest fleet-core-brief-publish-crash-boundaries ()
   (fleet-test-with-fakes
     (let* ((fid (fleet-core-test-fleet store))
