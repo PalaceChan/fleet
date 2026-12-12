@@ -836,7 +836,9 @@ lost.
 
 - **Dependencies/resources:** task creation rejects cycles and missing/cross-fleet dependencies. A dependency
   is satisfied only by an explicit verified-success milestone for its recorded brief revision, not by runtime
-  idle or teardown. Failed/revised prerequisites hold dependents ready-but-blocked until the commander
+  idle or teardown alone. Once reached, the milestone survives a successful teardown (a `task-teardown`
+  operation `done`), which re-checks verification before removing the worktree its digests needed; a human
+  close, which archives unverifiable work, never stands in for it. Failed/revised prerequisites hold dependents ready-but-blocked until the commander
   explicitly revalidates scope. Canonical workspace claims persist through suspension until teardown; named
   external-resource claims persist until declared release/completion, not merely local runtime death. These
   claims prevent Fleet-scheduled concurrent mutation, not arbitrary same-user external edits.

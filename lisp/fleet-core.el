@@ -898,6 +898,29 @@ path that became unreadable or empty since verification counts as changed."
                                             (fleet-error nil))))))
                         arts)))))
 
+(defun fleet-core-dependency-satisfied-p (store task)
+  "Non-nil when prerequisite TASK satisfies a dependent's start.
+Either TASK passes `fleet-core-task-verified-p' now, or a successful
+teardown archived it: teardown re-checks that predicate after the runtime
+stops and before it removes anything, and is the only path that finishes a
+`task-teardown' operation as done.  Teardown removes a change task's
+worktree, so its `workspace/...' artifacts can no longer be re-hashed; the
+verification facts it enforced stand instead (phase done, every artifact
+verified at the current brief revision).  A human close is no substitute: it
+archives unverifiable work by design."
+  (or (fleet-core-task-verified-p store task)
+      (and (equal (plist-get task :lifecycle) "archived")
+           (equal (plist-get task :phase) "done")
+           (> (fleet-store-scalar store "SELECT COUNT(*) FROM operations WHERE task_id = ? AND kind = 'task-teardown' AND state = 'done'"
+                                  (plist-get task :id))
+              0)
+           (let ((arts (fleet-store-query store "SELECT verified, verified_brief_revision FROM artifacts WHERE task_id = ?" (plist-get task :id))))
+             (and arts
+                  (cl-every (lambda (a)
+                              (and (eql 1 (plist-get a :verified))
+                                   (eql (plist-get a :verified-brief-revision) (plist-get task :brief-revision))))
+                            arts))))))
+
 ;;;; Upstream report gate of a lieutenant's verified result (docs/lieutenants.md §4)
 ;;
 ;; The owner's contract after the 2026-09-23 reporting gap: a result goes
@@ -1529,7 +1552,7 @@ CALLBACK, when given, receives the finished operation row."
           (fleet-fail 'runtime-not-stopped "Predecessor runtime is not proven stopped" :runtime-id (plist-get rt :id) :lifecycle (plist-get rt :lifecycle))))
       (dolist (dep (fleet-store-query store "SELECT d.depends_on_id, t.phase, t.brief_revision, t.name FROM task_dependencies d JOIN tasks t ON t.id = d.depends_on_id WHERE d.task_id = ?" task-id))
         (let ((dep-task (fleet-store-get store "tasks" (plist-get dep :depends-on-id))))
-          (unless (fleet-core-task-verified-p store dep-task)
+          (unless (fleet-core-dependency-satisfied-p store dep-task)
             (fleet-fail 'dependency-unsatisfied "Prerequisite is not verified done at its recorded brief revision"
                         :dependency (plist-get dep :name) :phase (plist-get dep :phase)))))
       (fleet-core-owner-epoch)
