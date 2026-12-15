@@ -98,6 +98,31 @@
           (should (fleet-dashboard-attention-p w)) (should (string-match-p "d · report owed upstream" (nth 2 w)))))
       (should-not (fleet-dashboard-attention-p (fleet-dashboard-task-projection '(:lifecycle "active" :phase "done" :detail "d") fleet))))))
 
+(ert-deftest fleet-dashboard-paused-row-shows-the-probe-schedule ()
+  "A condition wait's row shows cadence, next run, last exit and horizon; a
+plain wait's row is unchanged.  Rendered in a disposable live buffer."
+  (fleet-dash-test-with
+    (let* ((fid (fleet-core-test-fleet store))
+           (tid (plist-get (fleet-core-test-study store fid) :id)))
+      (fleet-core-test-start store tid)
+      (let* ((rt (fleet-core-test-runtime store tid))
+             (horizon (fleet-core-test-iso (* 2 24 3600)))
+             (shown (format-time-string "%b %d %H:%M" (seconds-to-time (fleet-paths-time-float horizon)))))
+        (fleet-core-task-status store :runtime-id rt :phase "paused" :detail "waiting: CI"
+                                :wait (list :reason "CI run 9" :deadline (fleet-core-test-iso 1800)))
+        (fleet-dashboard-render)
+        (let ((line (fleet-dash-test-row-line (cons fid tid))))
+          (should (string-match-p "waiting: CI run 9" line))
+          (should-not (string-match-p "probe" line)))
+        (fleet-core-task-status store :runtime-id rt :phase "paused" :detail "waiting: settle"
+                                :wait (list :reason "settle run" :deadline horizon
+                                            :probe (list :argv ["true"] :every-sec 900)))
+        (setq fleet-test-fake-probe-results (list '(:exit 1 :output "")))
+        (should (= 1 (fleet-core-run-due-probes store)))
+        (fleet-dashboard-render)
+        (let ((line (fleet-dash-test-row-line (cons fid tid))))
+          (should (string-match-p (concat "waiting: settle run · probe every 15m · next [0-9][0-9]:[0-9][0-9] · last exit 1 · horizon " (regexp-quote shown)) line)))))))
+
 (ert-deftest fleet-dashboard-shows-a-lieutenant-result-owed-upstream-before-any-teardown ()
   "Owner contract after the 2026-09-23 reporting gap: a verified lieutenant
 result on an open request is visible as owed on the dashboard (row badge

@@ -85,5 +85,18 @@ fields null, cost as a string), so stats showed 0 tokens / 0 cost."
   (should (null (fleet-paths-seconds-between nil "2026-09-09T11:27:35.877Z")))
   (should (equal "202ms" (fleet-telemetry--fmt-secs 0.202))))
 
+(ert-deftest fleet-telemetry-summarizes-wait-delivery-and-retired-kinds ()
+  "Wait events say where they went; a retired `runtime-waiting-long' row from
+an existing database still renders (as its payload)."
+  (should (equal "wait expired: CI → operator"
+                 (fleet-telemetry--summarize "wait-deadline-expired" '(:detail "wait expired: CI" :delivered-to "rt"))))
+  (should (equal "condition wait fired: settle → supervisor (fleet parked)"
+                 (fleet-telemetry--summarize "wait-probe-fired" '(:detail "condition wait fired: settle" :fallback "fleet parked"))))
+  (should (equal "CI" (fleet-telemetry--summarize "wait-deadline-expired" '(:reason "CI"))))
+  (let ((old (fleet-telemetry--summarize "runtime-waiting-long"
+                                         (fleet-store-unjson "{\"reason\":\"CI\",\"multiple\":2,\"threshold-sec\":600,\"detail\":\"waiting 20 min, deadline x: CI\"}"))))
+    (should (stringp old))
+    (should (string-match-p "waiting 20 min" old))))
+
 (provide 'fleet-telemetry-tests)
 ;;; fleet-telemetry-tests.el ends here

@@ -37,9 +37,10 @@ systemd-owned process; **Emacs** owns state, scheduling and the dashboard.
    **Retired: `fleet-wait-watchdog-sec`.** The wait watchdog and its `runtime-waiting-long` events are gone
    (December 2026): a wait's deadline, a fired probe or a probe's horizon now wakes the waiting operator, not
    its supervisor. Delete the setting from your configuration. Left in place it does nothing and breaks
-   nothing: a `setq`, a `:custom` entry of `use-package` (which sets it through
-   `custom-theme-set-variables`) and a saved `custom-set-variables` entry all just set an unused variable.
-   Old `runtime-waiting-long` events in your database still read and show in telemetry.
+   nothing: a `use-package` `:custom` entry only records a theme value for an unknown variable (checked on
+   Emacs 31: no error, the variable stays unbound), and a `setq` or saved `custom-set-variables` entry just
+   sets an unused variable. Old `runtime-waiting-long` events in your database still read and show in
+   telemetry.
 
    **Models.** Without any of the above, operators run on the `default` of your owner model policy
    (`~/.config/fleet/config.json`, `models.default`), commanders on `models.commander` and lieutenants on
