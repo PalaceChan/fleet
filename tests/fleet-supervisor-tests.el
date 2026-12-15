@@ -17,6 +17,7 @@
            (fleet-supervisor--kick-timers (make-hash-table :test 'equal))
            (fleet-supervisor--wake-incident (make-hash-table :test 'equal))
            (fleet-core-event-sink #'fleet-supervisor-handle-event)
+           (fleet-core-operator-message-sink #'fleet-supervisor--on-operator-message)
            (fleet-eca-human-sink #'fleet-supervisor--human-sink)
            ;; installed by `fleet-supervisor-start' in production
            (fleet-store-actionable-event-hook (list #'fleet-supervisor--on-actionable-event)))
@@ -405,43 +406,84 @@ operators continue; the root gets an actionable event; busy/foreign refusals."
         (should (= 1 (length (plist-get (fleet-supervisor-pending-for-commander store fid) :events))))
         (should (= 1 (fleet-store-scalar store "SELECT COUNT(*) FROM event_receipts WHERE fleet_id = ? AND state = 'claimed'" fid)))))))
 
-(ert-deftest fleet-supervisor-tick-reports-a-long-wait-once-and-wakes-the-commander ()
-  "The supervisor tick runs the wait watchdog after deadline expiry; the
-resulting actionable event reaches the commander as a wake naming the task
-and the wait, and a second tick in the same window adds nothing."
+(ert-deftest fleet-supervisor-tick-hands-an-expired-wait-to-the-operator ()
+  "Report §3.2 item 2 end to end.  The tick expires the wait; the `system'
+message reaches the operator's chat and the commander is not woken.  When
+the operator's turn on it ends with a new status (here: the next wait)
+nothing else happens; a turn that ends silently gives the commander exactly
+one `turn-unreported', which wakes it."
   (fleet-sup-test-with
-    (let* ((fleet-wait-watchdog-sec 1)
-           (fid (fleet-core-test-fleet store)) (cid (fleet-sup-test-commander store fid))
+    (let* ((fid (fleet-core-test-fleet store)) (cid (fleet-sup-test-commander store fid))
            (tid (plist-get (fleet-core-test-study store fid) :id)))
       (fleet-sup-test-settle)
       (fleet-core-test-start store tid)
+      (fleet-sup-test-settle)
+      (let* ((rt (fleet-core-test-runtime store tid))
+             (conn (fleet-eca-conn rt))
+             (to-operator (lambda () (fleet-sup-test-submissions (lambda (s) (string-match-p "reached its deadline" s))))))
+        ;; 1. the operator answers with its next wait: no turn-unreported, no wake
+        (setq fleet-test-fake-turn 'busy)
+        (fleet-core-task-status store :runtime-id rt :phase "paused" :detail "waiting: CI"
+                                :wait (list :reason "CI run 7" :deadline (fleet-core-test-iso -1)))
+        (fleet-supervisor--tick)
+        (fleet-sup-test-settle)
+        (should (= 1 (length (funcall to-operator))))
+        (should (eq conn (plist-get (car (funcall to-operator)) :conn)))
+        (should (string-match-p "CI run 7" (plist-get (car (funcall to-operator)) :text)))
+        (fleet-core-task-status store :runtime-id rt :phase "paused" :detail "waiting: CI again"
+                                :wait (list :reason "CI run 7, leg 2" :deadline (fleet-core-test-iso 1800)))
+        (fleet-test-fake-finish conn)
+        (fleet-sup-test-settle)
+        (should (= 0 (fleet-store-scalar store "SELECT COUNT(*) FROM events WHERE kind = 'turn-unreported'")))
+        (should (= 0 (length (fleet-sup-test-wakes store fid))))
+        (should (= 0 (fleet-store-scalar store "SELECT COUNT(*) FROM event_receipts WHERE fleet_id = ?" fid)))
+        ;; 2. the next expiry is read and the turn ends silently: one turn-unreported wakes the commander
+        (fleet-store-transaction store (fleet-store-update store "tasks" tid (list :wait-deadline (fleet-core-test-iso -1))))
+        (fleet-supervisor--tick)
+        (fleet-sup-test-settle)
+        (should (= 2 (length (funcall to-operator))))
+        (fleet-test-fake-finish conn)
+        (fleet-sup-test-settle)
+        (let ((ev (fleet-store-query1 store "SELECT * FROM events WHERE kind = 'turn-unreported'")))
+          (should ev)
+          (should (eql 1 (plist-get ev :actionable)))
+          (should (equal "system" (plist-get (fleet-store-unjson (plist-get ev :payload)) :origin)))
+          (should (string-match-p "Fleet's wait message" (plist-get (fleet-store-unjson (plist-get ev :payload)) :detail))))
+        (should (= 1 (fleet-store-scalar store "SELECT COUNT(*) FROM events WHERE kind = 'turn-unreported'")))
+        (let ((wakes (fleet-sup-test-wakes store fid)))
+          (should (= 1 (length wakes)))
+          (should (equal cid (plist-get (car wakes) :target-runtime-id)))
+          (should (string-match-p "turn-unreported" (plist-get (car wakes) :text)))
+          (should-not (string-match-p "wait-deadline-expired" (plist-get (car wakes) :text))))))))
+
+(ert-deftest fleet-supervisor-tick-falls-back-to-the-commander-when-the-operator-is-held ()
+  "In a parking fleet operator messages are held, so the expiry is not
+handed to the operator: it stays an actionable event and wakes the
+commander, as before."
+  (fleet-sup-test-with
+    (let* ((fid (fleet-core-test-fleet store)) (cid (fleet-sup-test-commander store fid))
+           (tid (plist-get (fleet-core-test-study store fid) :id)))
+      (fleet-sup-test-settle)
+      (fleet-core-test-start store tid)
+      (fleet-sup-test-settle)
       (setq fleet-test-fake-turn 'busy)
-      (fleet-core-task-status store :runtime-id (fleet-core-test-runtime store tid) :phase "paused" :detail "waiting: CI"
-                              :wait (list :reason "CI run 7" :deadline (fleet-core-test-iso 1800)))
-      (fleet-sup-test-settle)
-      ;; task-paused is not actionable: no wake yet, and a fresh wait is not long
-      (should (= 0 (length (fleet-sup-test-wakes store fid))))
-      (fleet-supervisor--tick)
-      (should (= 0 (fleet-store-scalar store "SELECT COUNT(*) FROM events WHERE kind = 'runtime-waiting-long'")))
-      ;; past one threshold the tick reports it once
-      (let ((t0 (fleet-paths-time-float (plist-get (fleet-store-query1 store "SELECT created_at FROM events WHERE kind = 'task-paused' AND task_id = ?" tid) :created-at))))
-        (should (fleet-test-wait-for (lambda () (>= (- (float-time) t0) 1.05)) 5)))
-      (fleet-supervisor--tick)
-      (should (= 1 (fleet-store-scalar store "SELECT COUNT(*) FROM events WHERE kind = 'runtime-waiting-long'")))
-      (should (= 0 (fleet-store-scalar store "SELECT COUNT(*) FROM events WHERE kind = 'wait-deadline-expired'")))
-      (fleet-supervisor--tick)
-      (should (= 1 (fleet-store-scalar store "SELECT COUNT(*) FROM events WHERE kind = 'runtime-waiting-long'")))
-      (fleet-sup-test-settle)
-      (let ((wakes (fleet-sup-test-wakes store fid)))
-        (should (= 1 (length wakes)))
-        (should (equal (plist-get (car wakes) :target-runtime-id) cid))
-        (should (string-match-p "runtime-waiting-long" (plist-get (car wakes) :text)))
-        (should (string-match-p "task `study1`" (plist-get (car wakes) :text)))
-        (should (string-match-p "CI run 7" (plist-get (car wakes) :text))))
-      ;; the task itself is untouched: still paused on the same wait, for the dashboard to show
-      (let ((task (fleet-store-get store "tasks" tid)))
-        (should (equal "paused" (plist-get task :phase)))
-        (should (equal "CI run 7" (plist-get task :wait-reason)))))))
+      (let ((rt (fleet-core-test-runtime store tid)))
+        (fleet-core-task-status store :runtime-id rt :phase "paused" :detail "waiting: CI"
+                                :wait (list :reason "CI run 8" :deadline (fleet-core-test-iso -1)))
+        (fleet-store-transaction store (fleet-store-update store "fleets" fid (list :lifecycle "parking")))
+        (fleet-supervisor--tick)
+        (fleet-sup-test-settle)
+        (should (= 0 (fleet-store-scalar store "SELECT COUNT(*) FROM messages WHERE target_runtime_id = ? AND origin = 'system'" rt)))
+        (should (= 1 (fleet-store-scalar store "SELECT COUNT(*) FROM event_receipts r JOIN events e ON e.id = r.event_id WHERE e.kind = 'wait-deadline-expired' AND r.fleet_id = ?" fid)))
+        ;; the commander learns of it once the fleet is active again (admission requires an active fleet)
+        (fleet-store-transaction store (fleet-store-update store "fleets" fid (list :lifecycle "active")))
+        (fleet-supervisor-kick fid 'event)
+        (fleet-sup-test-settle)
+        (let ((wakes (fleet-sup-test-wakes store fid)))
+          (should (= 1 (length wakes)))
+          (should (equal cid (plist-get (car wakes) :target-runtime-id)))
+          (should (string-match-p "wait-deadline-expired" (plist-get (car wakes) :text)))
+          (should (string-match-p "CI run 8" (plist-get (car wakes) :text))))))))
 
 (ert-deftest fleet-supervisor-rpc-actionable-event-wakes-without-external-kick ()
   "Rehearsal 1 bug A: `fleet_status done' created a pending receipt but nothing

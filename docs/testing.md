@@ -227,6 +227,9 @@ next real owner fleet as a test fixture. The following remain unverified as nati
   and verifies using the same root. Existing deterministic tests are not native operator acceptance.
 - **Cleanup refusal:** a change task with dirty/untracked/ignored paths is refused with the affected paths
   named, without removal. Preserve work; do not manufacture dirt in an owner worktree for this check.
+- **Condition-wait probes (TODO V03):** a real `systemd-run --user` probe unit reports exit 0/1/timeout,
+  is collected, and sees no provider key or Fleet credential. The deterministic suite runs real
+  subprocesses only through a fake `systemd-run` that execs what follows `--`.
 
 See [authority and interface](known-gaps.md#authority-and-interface),
 [fail-closed evidence](known-gaps.md#fail-closed-evidence), and

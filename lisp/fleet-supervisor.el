@@ -13,8 +13,8 @@
 ;;    dispatched only when the §9.2 admission rule holds; one bounded
 ;;    reminder per batch, then hold for a human.
 ;;
-;; Nothing here polls a model.  Timers only expire declared waits and
-;; report ones that have run long (both facts owned by fleet-core).
+;; Nothing here polls a model.  Timers only expire declared waits and start
+;; due condition-wait probes (both owned by fleet-core).
 
 ;;; Code:
 
@@ -38,7 +38,7 @@
 (defvar fleet-supervisor-change-hook nil "Run after committed state changes; the dashboard subscribes.")
 
 (defconst fleet-supervisor-wait-tick-sec 30
-  "Interval for declared-wait checks: deadline expiry and the long-wait watchdog.")
+  "Interval for declared-wait checks: deadline expiry and due condition-wait probes.")
 (defconst fleet-supervisor-wake-batch-limit 25 "Receipts claimed per wake message.")
 (defconst fleet-supervisor-empty-turn-retries 1
   "How many times a message whose turn produced nothing is resent as is.
@@ -173,6 +173,7 @@ CALLBACK gets a mode plist."
                  (setq fleet-supervisor--store (fleet-store-open (fleet-paths-db-file))
                        fleet-supervisor--read-only nil
                        fleet-core-event-sink #'fleet-supervisor-handle-event
+                       fleet-core-operator-message-sink #'fleet-supervisor--on-operator-message
                        fleet-eca-human-sink #'fleet-supervisor--human-sink)
                  (add-hook 'fleet-store-actionable-event-hook #'fleet-supervisor--on-actionable-event)
                  (fleet-supervisor--start-timers)
@@ -194,17 +195,31 @@ CALLBACK gets a mode plist."
           (run-with-timer fleet-supervisor-wait-tick-sec fleet-supervisor-wait-tick-sec #'fleet-supervisor--tick))))
 
 (defun fleet-supervisor--tick ()
-  "Periodic: expire declared waits, then report waits that have run long.
-Expiry runs first so a wait past its deadline is reported once, as expired,
-and never also as long-running.  Core owns both facts; this only ticks and
-kicks.  Emits events; never sends a wake by itself."
+  "Periodic: expire declared waits, then start the condition-wait probes due.
+Expiry runs first so a wait past its horizon is closed once and never
+probed again.  Core owns both facts and hands them to the operator (or, if
+it cannot be reached, to the supervisor as an actionable event); this only
+ticks and kicks.  Never sends a wake by itself."
   (when (and fleet-supervisor--store (fleet-supervisor-owner-p))
     (condition-case err
-        (when (> (+ (fleet-core-expire-waits fleet-supervisor--store)
-                    (fleet-core-watch-waits fleet-supervisor--store))
-                 0)
+        (when (> (fleet-core-expire-waits fleet-supervisor--store) 0)
           (dolist (f (fleet-store-fleets fleet-supervisor--store)) (fleet-supervisor-kick (plist-get f :id) 'event)))
-      (error (message "fleet-supervisor: tick error: %s" (error-message-string err))))))
+      (error (message "fleet-supervisor: tick error: %s" (error-message-string err))))
+    (condition-case err
+        (fleet-core-run-due-probes fleet-supervisor--store)
+      (error (message "fleet-supervisor: probe tick error: %s" (error-message-string err))))))
+
+(defun fleet-supervisor--on-operator-message (runtime-id)
+  "Dispatch RUNTIME-ID's lane soon: core queued a `system' message for it.
+Installed as `fleet-core-operator-message-sink'.  A zero timer keeps the
+dispatch out of the caller's transaction and process filter."
+  (let ((store fleet-supervisor--store))
+    (when store
+      (run-with-timer 0 nil (lambda ()
+                              (condition-case err
+                                  (when (eq store fleet-supervisor--store)
+                                    (fleet-supervisor--dispatch-lane store runtime-id))
+                                (error (message "fleet-supervisor: system message dispatch failed: %s" (error-message-string err)))))))))
 
 (defun fleet-supervisor--on-actionable-event (fleet-id _event-id _kind)
   "Schedule a wake admission for FLEET-ID after an actionable event.
@@ -220,7 +235,7 @@ operations journal are delivered without waiting for an unrelated kick."
   (maphash (lambda (_k tm) (cancel-timer tm)) fleet-supervisor--kick-timers)
   (clrhash fleet-supervisor--kick-timers)
   (when fleet-supervisor--store (fleet-store-close fleet-supervisor--store))
-  (setq fleet-supervisor--store nil fleet-core-event-sink nil fleet-eca-human-sink nil))
+  (setq fleet-supervisor--store nil fleet-core-event-sink nil fleet-core-operator-message-sink nil fleet-eca-human-sink nil))
 
 ;;;; Runtime observations from adapter events
 
@@ -594,14 +609,21 @@ Only when the lane is free and admission holds."
 The kinds `fleet-core-task-status' appends for phases done, failed,
 blocked and needs-decision (actionable: they wake the commander by
 themselves) and paused (not actionable, but a declared durable wait whose
-deadline will wake it).  `task-working' is deliberately absent: an
+deadline or probe brings the task back to its operator).  `task-working' is deliberately absent: an
 operator that answers a follow-up with a bare `working' and goes quiet is
 exactly the silent reply this check exists for (stall study cbb881f0,
 section 7.1).")
 
+(defconst fleet-supervisor--reported-origins '("commander" "system")
+  "Origins of operator messages whose turn must end with a status.
+`system' is Fleet's own wait delivery (a deadline, a fired probe, a
+horizon): the supervisor was deliberately not woken for it, so an operator
+that reads it and goes quiet would otherwise strand the task unseen.")
+
 (defun fleet-supervisor--check-turn-reported (store rt m)
-  "Record `turn-unreported' when RT's turn on commander message M had no reply.
-RT is an operator.  A commander message is answered with an actionable
+  "Record `turn-unreported' when RT's turn on message M had no reply.
+RT is an operator; M is from its commander or from Fleet itself
+\(`fleet-supervisor--reported-origins').  Either is answered with a
 `fleet_status'; chat text reaches nobody.  When no event of
 `fleet-supervisor--reply-status-kinds' from RT's task and runtime has
 `created_at' at or after M's, the commander is waiting on an answer that
@@ -624,7 +646,9 @@ timer, no threshold: the fact exists the moment the turn ends."
         (fleet-store-append-event store :fleet-id (plist-get rt :fleet-id) :task-id tid :runtime-id rid
                                   :kind "turn-unreported" :source "eca" :actionable t
                                   :payload (list :message-id (plist-get m :id) :sent-at (plist-get m :created-at)
-                                                 :detail (format "turn on your message ended without a status: %s"
+                                                 :origin (plist-get m :origin)
+                                                 :detail (format "turn on %s ended without a status: %s"
+                                                                 (if (equal (plist-get m :origin) "system") "Fleet's wait message" "your message")
                                                                  (fleet-eca--clip (or (plist-get m :text) "") 60))))))))
 
 (defun fleet-supervisor--on-message-finished (store rt mid &optional barren)
@@ -632,7 +656,7 @@ timer, no threshold: the fact exists the moment the turn ends."
 For wake messages check acknowledgment (one reminder, then hold); for a
 commander message to an operator check that the turn reported."
   (let ((m (fleet-store-get store "messages" mid)))
-    (when (and m (not barren) (equal (plist-get m :origin) "commander") (equal (plist-get rt :role) "operator"))
+    (when (and m (not barren) (member (plist-get m :origin) fleet-supervisor--reported-origins) (equal (plist-get rt :role) "operator"))
       (fleet-supervisor--check-turn-reported store rt m))
     (when (and m (member (plist-get m :origin) '("wake" "reminder")))
       (when-let* ((batch (fleet-store-query1 store "SELECT * FROM wake_batches WHERE message_id = ?" mid)))

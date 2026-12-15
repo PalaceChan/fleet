@@ -625,28 +625,54 @@ creation, and records it.  Returns the updated task row."
 
 ;;;; Operator status, decisions, waits, artifacts, external jobs
 
-(defcustom fleet-wait-watchdog-sec 0
-  "The wait watchdog is off by default (0); the owner picks a period to enable it.
-`quickstart.md' carries the owner's example of 600 seconds; the period is the
-owner's choice, not a Fleet recommendation.  It is opt-in because every report
-is one actionable event that costs the supervising lieutenant/commander an LLM
-turn; the owner enables it after a stall that the 1-hour deadline cap
-(`fleet-wait-deadline-max-sec') does not bound acceptably. At every whole
-multiple of `fleet-wait-watchdog-sec', `fleet-core-watch-waits' runs on the
-supervisor tick and emits one actionable `runtime-waiting-long' event to the
-fleet that owns the task. (openclaw 2026-09-19: an operator waited ~13
-minutes on its own already-complete external job and only the deadline reached
-the lieutenant; with the watchdog at 300 the first report would have come ~7
-minutes earlier.)
-The deadline expires regardless of this setting."
-  :type 'integer :group 'fleet)
+;; Waits wake the operator, never the supervisor, while the operator can be
+;; reached (`fleet-core--wake-operator').  The retired wait watchdog
+;; (`fleet-wait-watchdog-sec', `runtime-waiting-long') woke the supervisor
+;; every period of every declared wait: openclaw Dec 13-14, 233 of 291
+;; lieutenant wakes at ~$3.85 each, none of them news.  A deadline or a probe
+;; firing is delivered to the operator as a `system' message; only an
+;; unreachable operator turns it into an actionable event.
 
 (defcustom fleet-wait-deadline-max-sec 3600
-  "Longest declared wait an operator may ask for, in seconds from now.
+  "Longest plain declared wait (no probe) an operator may ask for, in seconds.
 `fleet_wait' and `fleet_status' with phase `paused' refuse a later deadline
-with `wait-deadline-too-far'.  A long job is waited for in bounded legs, each
-of which the watchdog and the deadline can report on."
+with `wait-deadline-too-far'.  A long job is waited for in bounded legs, or
+with a probe (`fleet-wait-probe-horizon-max-sec')."
   :type 'integer :group 'fleet)
+
+(defcustom fleet-wait-probes-enabled t
+  "Non-nil lets operators declare condition waits (a `probe' on `fleet_wait').
+Nil refuses every new probe wait with `probes-disabled' and stops running
+the probes of waits already declared; their horizons still expire."
+  :type 'boolean :group 'fleet)
+
+(defcustom fleet-wait-probe-horizon-max-sec (* 3 24 3600)
+  "Longest horizon (deadline) of a condition wait, in seconds from now.
+A probe wait is not silent: Fleet checks the condition on the supervisor
+tick at no token cost, so it may run longer than a plain wait."
+  :type 'integer :group 'fleet)
+
+(defconst fleet-core-probe-min-every-sec 60 "Shortest probe interval.")
+(defconst fleet-core-probe-default-every-sec 600 "Probe interval when none is given.")
+(defconst fleet-core-probe-default-timeout-sec 30 "Probe timeout when none is given.")
+(defconst fleet-core-probe-max-timeout-sec 60 "Longest probe timeout.")
+(defconst fleet-core-probe-max-in-flight 4 "Probes running at once across all tasks.")
+(defconst fleet-core-probe-error-streak 3 "Consecutive probe errors that fire the wait.")
+(defconst fleet-core-probe-message-output-bytes 2048 "Probe output bytes quoted to the operator.")
+
+(defvar fleet-core-probe-runner #'fleet-runtime-run-probe
+  "Function running one probe asynchronously; tests substitute a fake.
+Called with keywords :task-id :argv :cwd :timeout-sec :callback; CALLBACK
+gets (:exit N :output S :truncated B :timed-out B :error S).")
+
+(defvar fleet-core--probes-in-flight (make-hash-table :test 'equal)
+  "task-id -> (:event-id :token :started) of the probe running for it.
+In memory on purpose: after an owner restart nothing is in flight, and a
+probe that was due (or interrupted) simply runs at the first tick.")
+
+(defvar fleet-core-operator-message-sink nil
+  "Function (RUNTIME-ID) called after Fleet queued a `system' message for it.
+Installed by the supervisor, which dispatches the runtime's lane.")
 
 (defconst fleet-core-terminal-job-states '("completed" "failed" "cancelled")
   "External job states after which there is nothing left to wait for.")
@@ -658,15 +684,88 @@ yields the year 2000 for garbage, so a deadline is parsed strictly here."
   (and (stringp s)
        (condition-case nil (float-time (encode-time (iso8601-parse s))) (error nil))))
 
-(defun fleet-core--assert-wait-deadline (deadline now)
+(defun fleet-core--assert-wait-deadline (deadline now &optional max-sec)
   "Refuse DEADLINE unless it is an ISO-8601 timestamp no later than
-`fleet-wait-deadline-max-sec' after NOW.  A deadline already in the past is
-accepted: it expires on the next tick, which is the loudest thing it can do."
-  (let ((at (fleet-core--iso-seconds deadline)) (from (fleet-core--iso-seconds now)))
+MAX-SEC (default `fleet-wait-deadline-max-sec') after NOW.  A deadline
+already in the past is accepted: it expires on the next tick, which is the
+loudest thing it can do."
+  (let ((at (fleet-core--iso-seconds deadline)) (from (fleet-core--iso-seconds now))
+        (max-sec (or max-sec fleet-wait-deadline-max-sec)))
     (unless at (fleet-fail 'invalid-wait "wait deadline must be a UTC ISO-8601 timestamp" :deadline deadline))
-    (when (> (- at from) fleet-wait-deadline-max-sec)
+    (when (> (- at from) max-sec)
       (fleet-fail 'wait-deadline-too-far "wait deadline is beyond the maximum; declare a nearer checkpoint and wait again"
-                  :deadline deadline :requested-sec (round (- at from)) :max-sec fleet-wait-deadline-max-sec))))
+                  :deadline deadline :requested-sec (round (- at from)) :max-sec max-sec))))
+
+(defconst fleet-core--probe-keys '(:argv :every-sec :backoff :max-every-sec :timeout-sec)
+  "Keys of a normalized probe plist.")
+
+(defun fleet-core-wait-probe (probe)
+  "Validated, normalized copy of condition-wait PROBE, or nil for no probe.
+PROBE has the keys of `fleet-core--probe-keys': ARGV a non-empty list or
+vector of non-empty strings; EVERY-SEC an integer >= 60 (default 600);
+BACKOFF a number >= 1.0 (default 1.0); MAX-EVERY-SEC nil or an integer >=
+EVERY-SEC; TIMEOUT-SEC an integer 1..60 (default 30).  Refuses with
+`probes-disabled' when `fleet-wait-probes-enabled' is nil and with
+`invalid-wait' naming the offending field otherwise."
+  (when probe
+    (unless fleet-wait-probes-enabled
+      (fleet-fail 'probes-disabled "Condition waits are disabled by the owner; declare a plain wait (no probe) of at most 60 minutes"))
+    (unless (and (listp probe) (cl-evenp (length probe)))
+      (fleet-fail 'invalid-wait "probe must be an object" :probe probe))
+    (cl-loop for (k _v) on probe by #'cddr
+             unless (memq k fleet-core--probe-keys)
+             do (fleet-fail 'invalid-wait (format "unknown probe field %s" k) :allowed fleet-core--probe-keys))
+    (let* ((raw (plist-get probe :argv))
+           (argv (if (vectorp raw) (append raw nil) raw))
+           (every (or (plist-get probe :every-sec) fleet-core-probe-default-every-sec))
+           (backoff (or (plist-get probe :backoff) 1.0))
+           (max-every (plist-get probe :max-every-sec))
+           (timeout (or (plist-get probe :timeout-sec) fleet-core-probe-default-timeout-sec)))
+      (unless (and argv (listp argv) (cl-every (lambda (a) (and (stringp a) (not (string-empty-p a)))) argv))
+        (fleet-fail 'invalid-wait "probe argv must be a non-empty array of non-empty strings" :argv raw))
+      (unless (and (integerp every) (>= every fleet-core-probe-min-every-sec))
+        (fleet-fail 'invalid-wait (format "probe every_sec must be an integer of at least %d" fleet-core-probe-min-every-sec)
+                    :every-sec every :min fleet-core-probe-min-every-sec))
+      (unless (and (numberp backoff) (>= backoff 1.0))
+        (fleet-fail 'invalid-wait "probe backoff must be a number of at least 1.0" :backoff backoff))
+      (unless (or (null max-every) (and (integerp max-every) (>= max-every every)))
+        (fleet-fail 'invalid-wait "probe max_every_sec must be an integer of at least every_sec" :max-every-sec max-every :every-sec every))
+      (unless (and (integerp timeout) (<= 1 timeout fleet-core-probe-max-timeout-sec))
+        (fleet-fail 'invalid-wait (format "probe timeout_sec must be an integer from 1 to %d" fleet-core-probe-max-timeout-sec)
+                    :timeout-sec timeout :max fleet-core-probe-max-timeout-sec))
+      (list :argv (vconcat argv) :every-sec every :backoff (float backoff)
+            :max-every-sec max-every :timeout-sec timeout))))
+
+;;;; Probe schedule in tasks.detail
+;;
+;; A probe wait's schedule is durable without a schema change: the spec lives
+;; in the wait's `task-paused' payload, and the state (probes run, last exit,
+;; next due time, current interval, error streak) is the prefix of
+;; `tasks.detail', which the dashboard already shows.  The prefix is written
+;; and parsed only here.  Text appended after it (`sent since:') is kept as
+;; the tail.
+
+(defun fleet-core--iso-at (secs)
+  "`fleet-paths-now'-style timestamp of float epoch SECS."
+  (format-time-string "%Y-%m-%dT%H:%M:%S.%3NZ" (seconds-to-time secs) t))
+
+(defun fleet-core-probe-detail (state)
+  "Task detail line for probe STATE (:n :exit :at :next :every :errors :tail)."
+  (format "probe #%d%s · next %s · every %ds · errors %d%s"
+          (plist-get state :n)
+          (if (plist-get state :exit) (format " exit %s at %s" (plist-get state :exit) (plist-get state :at)) "")
+          (plist-get state :next) (plist-get state :every) (plist-get state :errors)
+          (if (plist-get state :tail) (concat " · " (plist-get state :tail)) "")))
+
+(defun fleet-core-probe-state (detail)
+  "Probe state parsed from task DETAIL, or nil when DETAIL is not a probe line."
+  (when (and (stringp detail)
+             (string-match (concat "\\`probe #\\([0-9]+\\)\\(?: exit \\([^ ]+\\) at \\([^ ]+\\)\\)?"
+                                   " · next \\([^ ]+\\) · every \\([0-9]+\\)s · errors \\([0-9]+\\)\\(?: · \\(\\(?:.\\|\n\\)*\\)\\)?\\'")
+                           detail))
+    (list :n (string-to-number (match-string 1 detail)) :exit (match-string 2 detail) :at (match-string 3 detail)
+          :next (match-string 4 detail) :every (string-to-number (match-string 5 detail))
+          :errors (string-to-number (match-string 6 detail)) :tail (match-string 7 detail))))
 
 (defun fleet-core--wait-job (store rt job-id)
   "External job row JOB-ID named by a wait of runtime RT, or nil.
@@ -702,11 +801,16 @@ Signals `stale-runtime' otherwise.  TASK-ID, when given, must match."
 
 (cl-defun fleet-core-task-status (store &key runtime-id phase detail decision wait artifacts)
   "Accept an operator status from RUNTIME-ID: PHASE, DETAIL, optional DECISION,
-WAIT (:reason :deadline :job-id) and ARTIFACTS (list of plists).  Terminal
-phases cannot revert; done requires registered artifacts.  Returns a plist.
+WAIT (:reason :deadline :job-id :probe) and ARTIFACTS (list of plists).
+Terminal phases cannot revert; done requires registered artifacts.  Returns
+a plist.
 
 A `paused' wait needs a reason and an ISO-8601 deadline within
 `fleet-wait-deadline-max-sec' (`invalid-wait', `wait-deadline-too-far').
+With a :probe (`fleet-core-wait-probe') it is a condition wait: the
+deadline is its horizon, bounded by `fleet-wait-probe-horizon-max-sec'
+instead, the normalized probe is recorded in the `task-paused' payload, and
+the task detail becomes the probe schedule with the first run due now.
 When its :job-id names one of the task's external jobs that is already
 terminal (`fleet-core-terminal-job-states'), nothing is paused and nothing
 is written: the result carries `:paused :false' with the job's state and
@@ -715,7 +819,8 @@ for.  Another task's job id is `forbidden'."
   (let* ((rt (fleet-core-runtime-authorized store runtime-id))
          (task (fleet-store-get store "tasks" (plist-get rt :task-id)))
          (tid (plist-get task :id)) (fid (plist-get task :fleet-id))
-         (now (fleet-paths-now)))
+         (now (fleet-paths-now))
+         (probe nil))
     (unless (member phase fleet-core-operator-phases) (fleet-fail 'invalid-status "Unknown phase" :phase phase))
     (when (and (member (plist-get task :phase) fleet-core-terminal-phases) (not (equal phase (plist-get task :phase))))
       (fleet-fail 'terminal-phase "Terminal scope cannot change except through retask" :current (plist-get task :phase) :requested phase))
@@ -724,7 +829,9 @@ for.  Another task's job id is `forbidden'."
     (when (equal phase "paused")
       (unless (and (plist-get wait :reason) (plist-get wait :deadline))
         (fleet-fail 'invalid-status "paused requires a wait reason and deadline"))
-      (fleet-core--assert-wait-deadline (plist-get wait :deadline) now)
+      (setq probe (fleet-core-wait-probe (plist-get wait :probe)))
+      (fleet-core--assert-wait-deadline (plist-get wait :deadline) now
+                                        (if probe fleet-wait-probe-horizon-max-sec fleet-wait-deadline-max-sec))
       (let ((job (fleet-core--wait-job store rt (plist-get wait :job-id))))
         (when (and job (member (plist-get job :state) fleet-core-terminal-job-states))
           (cl-return-from fleet-core-task-status
@@ -732,6 +839,10 @@ for.  Another task's job id is `forbidden'."
                   :job-id (plist-get job :id) :job-state (plist-get job :state) :disposition (plist-get job :disposition)
                   :message (format "External job %s is already %s; nothing to wait for. Continue with its result instead of pausing."
                                    (plist-get job :id) (plist-get job :state)))))))
+    (when probe
+      (setq wait (fleet-core--merge-plist wait (list :probe probe))
+            detail (fleet-core-probe-detail (list :n 0 :next now :every (plist-get probe :every-sec) :errors 0
+                                                  :tail (or detail (format "waiting: %s" (plist-get wait :reason)))))))
     (fleet-store-transaction store
       (dolist (a artifacts) (fleet-core--register-artifact store tid a))
       (when (equal phase "done")
@@ -1073,56 +1184,238 @@ Returns (:ok t :job-id :task-id :fleet-id :state :previous-state :settled-by
             (list :ok t :job-id job-id :task-id tid :fleet-id fid :state state :previous-state previous
                   :settled-by actor :event-id event-id)))))))
 
+;;;; Wait delivery: deadlines and probes wake the operator
+
+(defun fleet-core--operator-unreachable (store task)
+  "Why TASK's operator cannot take a Fleet message now, or nil when it can.
+A message is handed over only when it would be dispatched: the fleet is
+active (a parking or parked fleet holds operator messages), the task is
+active, and its current runtime is a ready operator with a ready connection.
+Anything else returns a short reason and the caller falls back to an
+actionable event for the supervisor, so the fact is never lost."
+  (let* ((fleet (fleet-store-get store "fleets" (plist-get task :fleet-id)))
+         (rid (plist-get task :current-runtime-id))
+         (rt (and rid (fleet-store-get store "runtimes" rid)))
+         (conn (and rid (fleet-eca-conn rid))))
+    (cond ((not (equal (plist-get fleet :lifecycle) "active")) (format "fleet %s" (plist-get fleet :lifecycle)))
+          ((not (equal (plist-get task :lifecycle) "active")) (format "task %s" (plist-get task :lifecycle)))
+          ((not (and rt (equal (plist-get rt :role) "operator") (equal (plist-get rt :lifecycle) "ready")))
+           (format "operator runtime %s" (if rt (plist-get rt :lifecycle) "missing")))
+          ((not (and conn (eq (fleet-eca-conn-state conn) 'ready))) "operator connection not ready"))))
+
+(cl-defun fleet-core--wake-operator (store task &key kind payload text)
+  "Append event KIND about TASK and queue TEXT for its operator, in one transaction.
+The `system' message goes to TASK's current runtime, pinned to its brief
+revision; the event is then not actionable and names the message.  When
+`fleet-core--operator-unreachable' gives a reason, no message is queued and
+the event is actionable instead, carrying the reason as :fallback, so the
+supervisor learns of it exactly as before.  Returns (:event-id :message-id
+:runtime-id); call `fleet-core--message-queued' after the transaction."
+  (let* ((blocker (fleet-core--operator-unreachable store task))
+         (rid (plist-get task :current-runtime-id))
+         (mid (and (not blocker) (fleet-paths-uuid)))
+         (now (fleet-paths-now))
+         event-id)
+    (fleet-store-transaction store
+      (when mid
+        (fleet-store-insert store "messages"
+                            (list :id mid :sender "fleet" :fleet-id (plist-get task :fleet-id) :task-id (plist-get task :id)
+                                  :target-runtime-id rid :origin "system" :text text :state "queued"
+                                  :brief-revision (plist-get task :brief-revision) :created-at now :updated-at now)))
+      (setq event-id (fleet-store-append-event
+                      store :fleet-id (plist-get task :fleet-id) :task-id (plist-get task :id) :runtime-id rid :kind kind
+                      :payload (append payload (if mid (list :delivered-to rid :message-id mid) (list :fallback blocker)))
+                      :actionable (and blocker t))))
+    (list :event-id event-id :message-id mid :runtime-id (and mid rid))))
+
+(defun fleet-core--message-queued (runtime-id)
+  "Tell the supervisor that a `system' message waits on RUNTIME-ID's lane."
+  (when (and runtime-id fleet-core-operator-message-sink)
+    (funcall fleet-core-operator-message-sink runtime-id)))
+
 (defun fleet-core-expire-waits (store)
-  "Emit one wait-deadline-expired event per paused task whose deadline passed.
-Return the count of emitted events."
-  (let ((now (fleet-paths-now)) (n 0))
+  "Close every paused wait whose deadline passed; return how many.
+Each clears the deadline and is handed to the operator by
+`fleet-core--wake-operator' as a `wait-deadline-expired' event plus a
+`system' message: for a plain wait \"do the check now\", for a condition
+wait (a probe schedule in the detail) the horizon instruction to stop
+waiting and report as the brief says.  Only an unreachable operator makes
+the event actionable for the supervisor."
+  (let ((now (fleet-paths-now)) (n 0) (queued nil))
     (dolist (task (fleet-store-query store "SELECT * FROM tasks WHERE phase = 'paused' AND wait_deadline IS NOT NULL AND wait_deadline <= ? AND lifecycle = 'active'" now))
-      (fleet-store-transaction store
-        (fleet-store-update store "tasks" (plist-get task :id)
-                            (fleet-store-touch (list :detail (format "wait expired: %s" (plist-get task :wait-reason)) :detail-at now :wait-deadline nil)))
-        (fleet-store-append-event store :fleet-id (plist-get task :fleet-id) :task-id (plist-get task :id) :kind "wait-deadline-expired"
-                                  :payload (list :reason (plist-get task :wait-reason) :job-id (plist-get task :wait-job-id)) :actionable t))
-      (cl-incf n))
+      (let* ((reason (plist-get task :wait-reason))
+             (deadline (plist-get task :wait-deadline))
+             (probe (fleet-core-probe-state (plist-get task :detail)))
+             r)
+        (fleet-store-transaction store
+          (fleet-store-update store "tasks" (plist-get task :id)
+                              (fleet-store-touch (list :detail (format "%s: %s" (if probe "wait horizon reached" "wait expired") reason)
+                                                       :detail-at now :wait-deadline nil)))
+          (setq r (fleet-core--wake-operator
+                   store task :kind "wait-deadline-expired"
+                   :payload (append (list :reason reason :job-id (plist-get task :wait-job-id) :deadline deadline
+                                          :detail (format "%s: %s" (if probe "condition wait reached its horizon" "wait expired") reason))
+                                    (when probe (list :probe t :probes (plist-get probe :n) :last-exit (plist-get probe :exit))))
+                   :text (if probe
+                             (format "Fleet: your condition wait \"%s\" reached its horizon %s without firing (%d probe(s)%s). Stop waiting: record what you observed in progress.md, then report `done` or `blocked` with fleet_status as your brief says for this case; the user decides what next."
+                                     reason deadline (plist-get probe :n)
+                                     (if (plist-get probe :exit) (format ", last exit %s at %s" (plist-get probe :exit) (plist-get probe :at)) ""))
+                           (format "Fleet: your wait \"%s\" reached its deadline %s. Do the check now, then report with fleet_status or declare the next wait."
+                                   reason deadline)))))
+        (push (plist-get r :runtime-id) queued)
+        (cl-incf n)))
+    (mapc #'fleet-core--message-queued (delq nil queued))
     n))
 
-(defun fleet-core-watch-waits (store &optional now)
-  "Emit `runtime-waiting-long' for paused tasks that have waited past the threshold.
-NOW (ISO-8601, default the clock) is the observation time; the supervisor
-ticks this after `fleet-core-expire-waits'.  For every active task that is
-`paused' with a live deadline, the wait began at its latest `task-paused'
-event; once it has lasted K whole multiples of `fleet-wait-watchdog-sec'
-\(K >= 1) exactly one actionable event carrying `:multiple' K goes to the
-task's own fleet, and nothing more until the next multiple.  A superseding
-status appends a newer `task-paused' (a fresh wait, its own count) or leaves
-`paused' altogether, and an expired wait has no deadline any more, so
-neither is ever reported here.  Return the count of emitted events."
-  (let ((now (or now (fleet-paths-now))) (n 0))
-    (when (> fleet-wait-watchdog-sec 0)
-      (dolist (task (fleet-store-query store "SELECT * FROM tasks WHERE phase = 'paused' AND wait_deadline IS NOT NULL AND lifecycle = 'active'"))
-        (let* ((tid (plist-get task :id))
-               (since (fleet-store-query1 store "SELECT seq, created_at FROM events WHERE task_id = ? AND kind = 'task-paused' ORDER BY seq DESC LIMIT 1" tid))
-               (waited (and since (fleet-paths-seconds-between (plist-get since :created-at) now)))
-               (k (and waited (floor waited fleet-wait-watchdog-sec)))
-               (last (and since (fleet-store-query1 store "SELECT payload FROM events WHERE task_id = ? AND kind = 'runtime-waiting-long' AND seq > ? ORDER BY seq DESC LIMIT 1"
-                                                    tid (plist-get since :seq))))
-               (last-k (or (and last (plist-get (fleet-store-unjson (plist-get last :payload)) :multiple)) 0)))
-          (when (and k (>= k 1) (> k last-k))
-            (let* ((job-id (plist-get task :wait-job-id))
-                   (job (and job-id (fleet-store-get store "external_jobs" job-id)))
-                   (minutes (round (/ waited 60.0))))
-              (fleet-store-transaction store
-                (fleet-store-append-event store :fleet-id (plist-get task :fleet-id) :task-id tid :runtime-id (plist-get task :current-runtime-id)
-                                          :kind "runtime-waiting-long" :actionable t
-                                          :payload (list :reason (plist-get task :wait-reason) :job-id job-id
-                                                         :job-state (and job (plist-get job :state))
-                                                         :deadline (plist-get task :wait-deadline)
-                                                         :waited-sec (round waited) :threshold-sec fleet-wait-watchdog-sec :multiple k
-                                                         :detail (format "waiting %d min, deadline %s%s: %s" minutes (plist-get task :wait-deadline)
-                                                                         (if job (format ", job %s is %s" job-id (plist-get job :state)) "")
-                                                                         (plist-get task :wait-reason)))))
-              (cl-incf n))))))
-    n))
+;;;; Condition-wait probes (run on the supervisor tick; zero tokens until they fire)
+
+(defun fleet-core--paused-wait (store task)
+  "(:event-id ID :wait PLIST) of TASK's latest `task-paused' event, or nil."
+  (when-let* ((ev (fleet-store-query1 store "SELECT id, payload FROM events WHERE task_id = ? AND kind = 'task-paused' ORDER BY seq DESC LIMIT 1"
+                                      (plist-get task :id))))
+    (list :event-id (plist-get ev :id) :wait (plist-get (fleet-store-unjson (plist-get ev :payload)) :wait))))
+
+(defun fleet-core-run-due-probes (store &optional now)
+  "Start every due probe within the concurrency bounds; return how many started.
+A task qualifies while it is active and `paused' with a live horizon and a
+probe schedule in its detail whose next due time is at or before NOW.  At
+most one probe runs per task and `fleet-core-probe-max-in-flight' in all; a
+task whose probe is still running is skipped, never stacked, and a due probe
+beyond the cap waits for the next tick.  The spec is read from the wait's
+`task-paused' payload, so after an owner restart a due probe runs here at
+the first tick.  Nothing runs while `fleet-wait-probes-enabled' is nil."
+  (let ((now (or now (fleet-paths-now))) (started 0))
+    (when fleet-wait-probes-enabled
+      (dolist (task (fleet-store-query store "SELECT * FROM tasks WHERE phase = 'paused' AND wait_deadline IS NOT NULL AND wait_deadline > ? AND lifecycle = 'active' AND detail LIKE 'probe #%' ORDER BY detail_at" now))
+        (let ((state (fleet-core-probe-state (plist-get task :detail))))
+          (when (and state
+                     (< (hash-table-count fleet-core--probes-in-flight) fleet-core-probe-max-in-flight)
+                     (not (gethash (plist-get task :id) fleet-core--probes-in-flight))
+                     (let ((due (fleet-paths-time-float (plist-get state :next))))
+                       (or (null due) (<= due (fleet-paths-time-float now)))))
+            (when-let* ((pw (fleet-core--paused-wait store task))
+                        (probe (plist-get (plist-get pw :wait) :probe)))
+              (fleet-core--start-probe store task (plist-get pw :event-id) probe)
+              (cl-incf started))))))
+    started))
+
+(defun fleet-core--start-probe (store task event-id probe)
+  "Run PROBE for TASK's wait EVENT-ID through `fleet-core-probe-runner'.
+The result callback carries the task, the wait's event id, a token for this
+run and the owner epoch, so it can neither record into a newer wait nor
+outlive its owner."
+  (let* ((tid (plist-get task :id)) (token (fleet-paths-uuid))
+         (epoch (ignore-errors (fleet-core-owner-epoch)))
+         (done (lambda (result) (fleet-core--probe-finished store tid event-id token epoch result))))
+    (puthash tid (list :event-id event-id :token token :started (fleet-paths-now)) fleet-core--probes-in-flight)
+    (condition-case err
+        (funcall fleet-core-probe-runner :task-id tid :argv (append (plist-get probe :argv) nil)
+                 :cwd (fleet-core-task-workspace-dir store task) :timeout-sec (plist-get probe :timeout-sec)
+                 :callback done)
+      (error (funcall done (list :exit -1 :output "" :error (error-message-string err)))))))
+
+(defun fleet-core--probe-finished (store task-id event-id token epoch result)
+  "Release TASK-ID's in-flight slot for run TOKEN and record RESULT.
+Only the run that holds the slot records, and only while the owner of
+epoch EPOCH still holds the lease: a second answer of the same run, or one
+from before a restart, changes nothing."
+  (when (equal (plist-get (gethash task-id fleet-core--probes-in-flight) :token) token)
+    (remhash task-id fleet-core--probes-in-flight)
+    (condition-case err
+        (when (and epoch (equal epoch (ignore-errors (fleet-core-owner-epoch))))
+          (fleet-core-probe-result store task-id event-id result))
+      (error (message "Fleet: probe result for task %s not recorded: %s" task-id (error-message-string err))))))
+
+(defun fleet-core--clip-bytes (s n)
+  "S cut to at most N bytes (on a character boundary)."
+  (let ((s (or s "")))
+    (if (<= (string-bytes s) n) s
+      (let ((out (substring s 0 (min (length s) n))))
+        (while (> (string-bytes out) n) (setq out (substring out 0 -1)))
+        out))))
+
+(defun fleet-core--probe-next-every (probe every)
+  "Interval after a \"not yet\" at interval EVERY under PROBE's backoff."
+  (let ((next (round (* every (or (plist-get probe :backoff) 1.0)))))
+    (max every (if (plist-get probe :max-every-sec) (min next (plist-get probe :max-every-sec)) next))))
+
+(defun fleet-core-probe-result (store task-id event-id result &optional now)
+  "Record probe RESULT for TASK-ID's wait EVENT-ID; return the outcome symbol.
+Ignored (nil) unless the task is still active, paused with a live horizon,
+on the same wait (its latest `task-paused' event is EVENT-ID) and on a probe
+schedule.  Exit 0 fires the wait (`fired'); exit 1 is `not-yet': the next
+run is due after the interval grown by the probe's backoff.  Anything else
+-- another exit, a timeout, a spawn failure -- is an `error' and the next
+run keeps the interval; `fleet-core-probe-error-streak' consecutive errors
+fire the wait with the error (`errored')."
+  (let* ((now (or now (fleet-paths-now)))
+         (task (fleet-store-get store "tasks" task-id))
+         (state (and task (fleet-core-probe-state (plist-get task :detail))))
+         (pw (and state (fleet-core--paused-wait store task)))
+         (probe (plist-get (plist-get pw :wait) :probe)))
+    (when (and probe (equal (plist-get pw :event-id) event-id)
+               (equal (plist-get task :phase) "paused") (equal (plist-get task :lifecycle) "active")
+               (plist-get task :wait-deadline))
+      (let* ((exit (plist-get result :exit))
+             (timed-out (plist-get result :timed-out))
+             (outcome (cond ((or timed-out (plist-get result :error)) 'error)
+                            ((eql exit 0) 'fired)
+                            ((eql exit 1) 'not-yet)
+                            (t 'error)))
+             (label (cond (timed-out "timeout") ((plist-get result :error) "spawn-error") (t (format "%s" exit))))
+             (n (1+ (plist-get state :n)))
+             (errors (if (eq outcome 'error) (1+ (plist-get state :errors)) 0))
+             (every (plist-get state :every)))
+        (cond
+         ((or (eq outcome 'fired) (>= errors fleet-core-probe-error-streak))
+          (fleet-core--fire-probe-wait store task (if (eq outcome 'fired) 'fired 'errored) n errors label result now)
+          (if (eq outcome 'fired) 'fired 'errored))
+         (t
+          (let ((next-every (if (eq outcome 'not-yet) (fleet-core--probe-next-every probe every) every)))
+            (fleet-store-transaction store
+              (fleet-store-update store "tasks" task-id
+                                  (fleet-store-touch
+                                   (list :detail (fleet-eca--clip (fleet-core-probe-detail
+                                                                   (list :n n :exit label :at now
+                                                                         :next (fleet-core--iso-at (+ (fleet-paths-time-float now) next-every))
+                                                                         :every next-every :errors errors :tail (plist-get state :tail)))
+                                                                  300)
+                                         :detail-at now)))))
+          outcome))))))
+
+(defun fleet-core--fire-probe-wait (store task outcome n errors label result now)
+  "Close TASK's condition wait after its probe's OUTCOME (`fired' or `errored').
+N probes ran, the last with exit LABEL and RESULT, ERRORS of them in a row
+failed.  Clears the horizon, appends `wait-probe-fired' and wakes the
+operator through `fleet-core--wake-operator' with the output head."
+  (let* ((reason (plist-get task :wait-reason))
+         (output (fleet-core--clip-bytes (plist-get result :output) fleet-core-probe-message-output-bytes))
+         (fired (eq outcome 'fired))
+         r)
+    (fleet-store-transaction store
+      (fleet-store-update store "tasks" (plist-get task :id)
+                          (fleet-store-touch (list :detail (fleet-eca--clip (format "%s after %d probe(s): %s"
+                                                                                   (if fired "condition met" (format "probe failed %d times" errors))
+                                                                                   n reason)
+                                                                           300)
+                                                   :detail-at now :wait-deadline nil)))
+      (setq r (fleet-core--wake-operator
+               store task :kind "wait-probe-fired"
+               :payload (list :reason reason :outcome (if fired "condition-met" "probe-errors") :exit label :probes n
+                              :errors errors :error (plist-get result :error) :output output
+                              :truncated (and (or (plist-get result :truncated)
+                                                  (< (length output) (length (or (plist-get result :output) ""))))
+                                              t)
+                              :deadline (plist-get task :wait-deadline) :job-id (plist-get task :wait-job-id)
+                              :detail (format "condition wait %s: %s" (if fired "fired" "stopped on probe errors") reason))
+               :text (if fired
+                         (format "Fleet: your condition wait \"%s\" fired at %s (exit 0) after %d probe(s). Probe output:\n```\n%s\n```\nAct on it, then report with fleet_status or declare the next wait."
+                                 reason now n output)
+                       (format "Fleet: your condition wait \"%s\" stopped at %s: its probe failed %d times in a row (last: %s%s) after %d probe(s). Probe output:\n```\n%s\n```\nCheck the condition yourself or fix the probe, then report with fleet_status or declare the next wait."
+                               reason now errors label
+                               (if (plist-get result :error) (format ", %s" (plist-get result :error)) "")
+                               n output)))))
+    (fleet-core--message-queued (plist-get r :runtime-id))))
 
 ;;;; Operations journal
 

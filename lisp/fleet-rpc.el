@@ -348,12 +348,12 @@ when neither is given, so callers decide whether that is allowed."
         ("fleet_status"
          (fleet-core-task-status store :runtime-id (plist-get actor :runtime-id) :phase (plist-get params :phase) :detail (plist-get params :detail)
                                  :decision (fleet-rpc--decision (plist-get params :decision))
-                                 :wait (let ((w (plist-get params :wait))) (and w (list :reason (plist-get w :reason) :deadline (plist-get w :deadline) :job-id (plist-get w :job_id))))
+                                 :wait (let ((w (plist-get params :wait))) (and w (fleet-rpc--wait w)))
                                  :artifacts (mapcar #'fleet-rpc--artifact (fleet-rpc--lst (plist-get params :artifacts)))))
         ("fleet_wait"
          (fleet-core-task-status store :runtime-id (plist-get actor :runtime-id) :phase "paused"
                                  :detail (format "waiting: %s" (plist-get params :reason))
-                                 :wait (list :reason (plist-get params :reason) :deadline (plist-get params :deadline) :job-id (plist-get params :job_id))))
+                                 :wait (fleet-rpc--wait params)))
         ("fleet_artifact_register"
          (mutation params (lambda ()
                             (when (and (not (fleet-rpc--operator-p actor)) (plist-get params :task_id))
@@ -483,6 +483,24 @@ when neither is given, so callers decide whether that is allowed."
   "Convert JSON decision object D to core keywords."
   (and d (list :question (plist-get d :question) :options (fleet-rpc--lst (plist-get d :options))
                :recommendation (plist-get d :recommendation) :authority (plist-get d :authority))))
+
+(defconst fleet-rpc--probe-keys
+  '((:argv . :argv) (:every_sec . :every-sec) (:backoff . :backoff)
+    (:max_every_sec . :max-every-sec) (:timeout_sec . :timeout-sec))
+  "Wire keys of a condition-wait probe and their core keywords.")
+
+(defun fleet-rpc--probe (p)
+  "Convert JSON probe object P to core keywords; `fleet-core-wait-probe' validates.
+Unknown keys pass through unchanged so core refuses them by name."
+  (if (and (listp p) (cl-evenp (length p)))
+      (cl-loop for (k v) on p by #'cddr
+               append (list (or (cdr (assq k fleet-rpc--probe-keys)) k) v))
+    p))
+
+(defun fleet-rpc--wait (w)
+  "Convert a JSON wait object W (or `fleet_wait' params) to core keywords."
+  (list :reason (plist-get w :reason) :deadline (plist-get w :deadline) :job-id (plist-get w :job_id)
+        :probe (and (plist-get w :probe) (fleet-rpc--probe (plist-get w :probe)))))
 
 (defun fleet-rpc--artifact (a)
   "Convert JSON artifact object A to core keywords."

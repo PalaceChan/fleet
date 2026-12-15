@@ -380,6 +380,82 @@ follows the same rules through the same core path."
         (should (= 1 (fleet-store-scalar store "SELECT COUNT(*) FROM events WHERE kind = 'tool-call' AND payload LIKE '%\"code\":\"invalid-wait\"%'")))
         (should (= 2 (fleet-store-scalar store "SELECT COUNT(*) FROM events WHERE kind = 'tool-call' AND payload LIKE '%\"code\":\"wait-deadline-too-far\"%'")))))))
 
+(ert-deftest fleet-rpc-wait-probe-validation-horizon-and-kill-switch ()
+  "Report §4.1 over the socket.  `fleet_wait' and `fleet_status' `wait' take
+an optional `probe'; with one the deadline is a horizon of up to
+`fleet-wait-probe-horizon-max-sec', without one the 1-hour cap holds.  argv
+must be a non-empty string array, every_sec >= 60, backoff >= 1.0,
+max_every_sec >= every_sec, timeout_sec 1..60, no unknown field; each is
+refused with `invalid-wait' and nothing is written.  With
+`fleet-wait-probes-enabled' nil a probe wait is `probes-disabled'."
+  (fleet-rpc-test-with
+    (let* ((fid (fleet-core-test-fleet store))
+           (tid (plist-get (fleet-core-test-study store fid "one") :id)))
+      (fleet-core-test-start store tid)
+      (let* ((tok (fleet-rpc-test-token (fleet-core-test-runtime store tid)))
+             (day2 (fleet-core-test-iso (* 2 24 3600)))
+             (paused (lambda () (fleet-store-scalar store "SELECT COUNT(*) FROM events WHERE kind = 'task-paused' AND task_id = ?" tid)))
+             (ok-probe (list :argv ["sh" "-c" "test -e /nonexistent"] :every_sec 900 :backoff 1.5 :max_every_sec 3600 :timeout_sec 20)))
+        ;; refusals, nothing written
+        (dolist (bad (list (list :argv [])
+                           (list :argv "sh -c true")
+                           (list :argv ["sh" 7])
+                           (list :argv [""])
+                           (list :every_sec 600)
+                           (list :argv ["true"] :every_sec 59)
+                           (list :argv ["true"] :every_sec 90.5)
+                           (list :argv ["true"] :backoff 0.5)
+                           (list :argv ["true"] :every_sec 600 :max_every_sec 300)
+                           (list :argv ["true"] :timeout_sec 61)
+                           (list :argv ["true"] :timeout_sec 0)
+                           (list :argv ["true"] :shell t)))
+          (should (equal "invalid-wait" (fleet-rpc-test-err (fleet-rpc-test-req "fleet_wait" tok (list :reason "x" :deadline day2 :probe bad))))))
+        (should (= 0 (funcall paused)))
+        ;; the horizon cap: 2 days is fine with a probe, 4 days is not; without a probe 2 days is too far
+        (should (equal "wait-deadline-too-far" (fleet-rpc-test-err (fleet-rpc-test-req "fleet_wait" tok (list :reason "x" :deadline (fleet-core-test-iso (* 4 24 3600)) :probe ok-probe)))))
+        (let ((err (plist-get (fleet-rpc-test-req "fleet_wait" tok (list :reason "x" :deadline day2)) :error)))
+          (should (equal "wait-deadline-too-far" (plist-get err :code)))
+          (should (eql 3600 (plist-get (plist-get err :evidence) :max-sec))))
+        (let ((fleet-wait-probe-horizon-max-sec 3600))
+          (should (equal "wait-deadline-too-far" (fleet-rpc-test-err (fleet-rpc-test-req "fleet_wait" tok (list :reason "x" :deadline day2 :probe ok-probe))))))
+        ;; kill switch
+        (let ((fleet-wait-probes-enabled nil))
+          (should (equal "probes-disabled" (fleet-rpc-test-err (fleet-rpc-test-req "fleet_wait" tok (list :reason "x" :deadline day2 :probe ok-probe)))))
+          (should (equal "probes-disabled" (fleet-rpc-test-err (fleet-rpc-test-req "fleet_status" tok (list :phase "paused" :wait (list :reason "x" :deadline day2 :probe ok-probe)))))))
+        (should (= 0 (funcall paused)))
+        ;; accepted: the normalized probe is in the payload, the schedule in the detail
+        (let ((r (plist-get (fleet-rpc-test-req "fleet_wait" tok (list :reason "settle run" :deadline day2 :probe ok-probe)) :result)))
+          (should (equal "paused" (plist-get r :phase))))
+        (let* ((task (fleet-store-get store "tasks" tid))
+               (p (fleet-store-unjson (plist-get (fleet-store-query1 store "SELECT payload FROM events WHERE kind = 'task-paused' AND task_id = ?" tid) :payload)))
+               (probe (plist-get (plist-get p :wait) :probe)))
+          (should (equal day2 (plist-get task :wait-deadline)))
+          (should (equal ["sh" "-c" "test -e /nonexistent"] (plist-get probe :argv)))
+          (should (eql 900 (plist-get probe :every-sec)))
+          (should (= 1.5 (plist-get probe :backoff)))
+          (should (eql 3600 (plist-get probe :max-every-sec)))
+          (should (eql 20 (plist-get probe :timeout-sec)))
+          (should (eql 900 (plist-get (fleet-core-probe-state (plist-get task :detail)) :every)))
+          (should (equal "waiting: settle run" (plist-get (fleet-core-probe-state (plist-get task :detail)) :tail))))
+        ;; defaults through fleet_status, and the detail the operator gave is kept as the tail
+        (should (equal "paused" (plist-get (plist-get (fleet-rpc-test-req "fleet_status" tok (list :phase "paused" :detail "watching CI" :wait (list :reason "CI" :deadline day2 :probe (list :argv ["true"])))) :result) :phase)))
+        (let* ((p (fleet-store-unjson (plist-get (fleet-store-query1 store "SELECT payload FROM events WHERE kind = 'task-paused' AND task_id = ? ORDER BY seq DESC LIMIT 1" tid) :payload)))
+               (probe (plist-get (plist-get p :wait) :probe))
+               (st (fleet-core-probe-state (plist-get (fleet-store-get store "tasks" tid) :detail))))
+          (should (eql 600 (plist-get probe :every-sec)))
+          (should (= 1.0 (plist-get probe :backoff)))
+          (should (null (plist-get probe :max-every-sec)))
+          (should (eql 30 (plist-get probe :timeout-sec)))
+          (should (equal "watching CI" (plist-get st :tail))))
+        ;; the schema advertises the probe to operators
+        (let* ((fleet-rpc--tools nil)
+               (wait (cl-find "fleet_wait" (fleet-rpc-tools-for-role "operator") :key (lambda (tool) (plist-get tool :name)) :test #'equal))
+               (probe (plist-get (plist-get (plist-get wait :inputSchema) :properties) :probe)))
+          (should probe)
+          (should (eql 60 (plist-get (plist-get (plist-get probe :properties) :every_sec) :minimum)))
+          (should (eql 60 (plist-get (plist-get (plist-get probe :properties) :timeout_sec) :maximum)))
+          (should-not (string-match-p "watchdog" (plist-get wait :description))))))))
+
 (ert-deftest fleet-rpc-brief-path-reads-a-file-under-the-fleet-directory ()
   "Live run 2026-09-17: a commander could not fit a 6k brief and the other
 arguments into one tool call.  brief_path keeps the call small; the file must

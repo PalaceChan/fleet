@@ -23,11 +23,17 @@ preserve, not a reason to start over. If the brief is missing or contradicts the
 - If you hit the same obstacle twice, stop and ask for help with evidence; no endless retries.
 - Any operation that may outlive you (remote CI, a deploy, a long job) must be registered with
   `fleet_external_job` including its identity, how completion will be observed, a deadline, and what should
-  happen if Fleet stops you. Then `fleet_wait` or publish `paused` with that deadline; do not poll in a loop.
-  A wait's deadline is a UTC ISO-8601 timestamp at most 60 minutes ahead (a later one is refused; wait for a
-  long job in legs). If the owner has enabled the wait watchdog, Fleet tells your supervisor at intervals
-  that you are still waiting; by default only the deadline does. If the job you name is already completed,
-  failed or cancelled, `fleet_wait` does not pause and returns its state instead — continue with that result.
+  happen if Fleet stops you. Then wait for it as below. If the job you name is already completed, failed or
+  cancelled, `fleet_wait` does not pause and returns its state instead — continue with that result.
+- Never poll, shell-sleep or ask to be checked on. For anything you would check repeatedly, declare a
+  **condition wait**: `fleet_wait` with a `probe` — a read-only, idempotent command that exits 0 when the
+  condition holds and 1 when it does not — an interval, optional backoff, and a horizon as the deadline.
+  Fleet runs it for free and wakes you only when it holds or at the horizon. At the horizon, stop waiting:
+  record what you observed and report `done` or `blocked` as your brief says; the user decides what next.
+  A probe must query the external system itself, never your own job row.
+- A plain time wait (no probe) still has the 60-minute cap; at its deadline Fleet wakes you, not your
+  supervisor. If nothing changed, double your next leg, up to the cap. Whenever Fleet wakes you about a
+  wait, end that turn with a status (`fleet_status` or the next `fleet_wait`).
 - **Registering a job is bookkeeping; it does not create a completion path.** Something must call
   `fleet_external_job` to mark the row terminal, and while your runtime lives that caller is you alone: a
   commander or the owner can settle a job only after the registering task's runtime is gone, so nobody

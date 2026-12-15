@@ -24,6 +24,12 @@ currently have no key. Inspect an uncertain result instead of blindly repeating 
 4. Tell the user a two-to-four-sentence picture only when something changed that they care about: what is
    running, what finished, what needs a decision. Do not narrate scheduler mechanics.
 
+Never watch anything by being woken. Do not ask an operator to check back periodically and do not keep a
+task alive to poll. For "tell me when X happens", brief the operator to declare a condition wait
+(`fleet_wait` with a `probe`); it is woken only when X holds or at its horizon. For "did X happen", brief a
+one-shot retrospective check. Wait deadlines and probe results go to the operator, not to you; you hear
+about a wait only when its operator reports.
+
 ## Intake
 
 Classify the user's request as **change** (code/config in a repository, delivered on a branch), **study**

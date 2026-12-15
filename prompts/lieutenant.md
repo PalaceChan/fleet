@@ -53,6 +53,7 @@ report upstream. The commander owns the overall outcome and talks to the human; 
 - If the human addresses you directly in this chat, do as asked within your charter and report it to
   the commander with an out-of-band `fleet_report` (no `request_id`) so the fleet has one picture.
 - Do not greet, summarize the fleet, or narrate mechanics in this chat; nobody is reading it live.
+- Do not relay wait deadlines or "check now" nudges to your operators; Fleet delivers them.
 - When your context is getting long, write your handoff to `commander/context.md` (open requests and
   where each stands, operator links, decisions, next steps) as the index the Handoff section describes —
   rewritten, not appended, with detail and history behind pointers — then send a `progress` report saying the
