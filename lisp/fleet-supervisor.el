@@ -69,6 +69,34 @@ error) had no side effects, so one resend is safe; after that the owner's
 model fallback gets its one try (`fleet-supervisor-model-fallbacks'), then
 the message finishes and the failure is surfaced instead.")
 
+(defcustom fleet-context-nudge-enabled t
+  "Non-nil: remind a runtime once when a state-changing turn left its handoff stale.
+After a turn with at least one successful mutating Fleet tool call
+\(`fleet-supervisor-context-mutations'), Fleet compares the modification
+time of the supervisor's `commander/context.md' or the operator's
+`progress.md' with the turn's start; when the file was not written during
+the turn it records a non-actionable `context-stale' event and queues one
+`system' message naming the operations and the file.  The turn answering
+that message is never checked.  nil turns the reminder off; the
+re-orientation after a compaction is unaffected."
+  :type 'boolean :group 'fleet)
+
+(defconst fleet-supervisor-context-mutations
+  '(("commander" . ("fleet_task_create" "fleet_task_start" "fleet_task_retask" "fleet_task_delivery"
+                    "fleet_task_teardown" "fleet_delegate" "fleet_report" "fleet_decision_resolve"
+                    "fleet_message_send" "fleet_artifact_verify" "fleet_external_job_settle"
+                    "fleet_lieutenant_replace"))
+    ("operator" . ("fleet_status" "fleet_wait" "fleet_external_job" "fleet_artifact_register")))
+  "Fleet tool calls that change state the runtime's handoff file must reflect.
+Keyed by stored runtime role: `commander' covers roots and lieutenants.
+Reads and `fleet_events_ack' are absent: an acknowledgment alone changes
+no state a successor would need.")
+
+(defconst fleet-supervisor-compaction-drop 0.5
+  "Fraction by which `session-tokens' must fall between consecutive turns.
+A drop of more than this between two `turn-finished' usages of one
+runtime is taken as an ECA compaction and answered by one re-orientation.")
+
 (defconst fleet-supervisor-model-fallbacks 1
   "How many times a barren turn's message is resent on the policy fallback.
 A barren turn (no text, no tool call; an error is allowed) had no side
@@ -361,7 +389,9 @@ RPC layer records every call it receives; this records the ones it cannot."
               (empty (and m (plist-get ev :empty) t))
               (barren (and m (plist-get ev :barren) t))
               (retry (and empty (fleet-supervisor--empty-turn-retry-p store m)))
-              (fallback (and barren (not retry) (fleet-supervisor--model-fallback-for store rt m))))
+              (fallback (and barren (not retry) (fleet-supervisor--model-fallback-for store rt m)))
+              ;; Read before this turn's own `turn-finished' is appended.
+              (prev-tokens (fleet-supervisor--last-session-tokens store rt)))
          ;; Telemetry: one non-actionable event per finished turn with usage and duration.
          (fleet-store-transaction store
            (fleet-store-append-event store :fleet-id fid :task-id tid :runtime-id rid :kind "turn-finished" :source "eca"
@@ -378,7 +408,9 @@ RPC layer records every call it receives; this records the ones it cannot."
                                                    (list :source (plist-get ev :source) :error-text (plist-get ev :error-text)
                                                          :usage (plist-get ev :usage) :empty empty :barren barren)))
            (when barren (fleet-supervisor--give-up-barren-turn store rt m (plist-get ev :error-text)))
-           (when mid (fleet-supervisor--on-message-finished store rt mid barren)))))
+           (when mid (fleet-supervisor--on-message-finished store rt mid barren))
+           (when (and m (not barren)) (fleet-supervisor--check-context-updated store rt m ev))))
+         (fleet-supervisor--check-compaction store rt m prev-tokens (plist-get ev :usage)))
        ;; Dispatch the next queued message only after the current input chunk
        ;; is fully observed: ECA emits `statusChanged idle' and `progress
        ;; finished' together, and a prompt submitted from inside the first
@@ -458,8 +490,10 @@ RPC layer records every call it receives; this records the ones it cannot."
     (fleet-store-transaction store
       (fleet-store-update store "messages" mid (fleet-store-touch (list :state state :evidence (and evidence (fleet-store-json evidence))))))))
 
-(cl-defun fleet-supervisor-enqueue (store &key fleet-id task-id target-runtime-id origin text sender idempotency-key brief-revision)
+(cl-defun fleet-supervisor-enqueue (store &key fleet-id task-id target-runtime-id origin text sender idempotency-key brief-revision no-dispatch)
   "Durably queue TEXT for TARGET-RUNTIME-ID.
+NO-DISPATCH leaves the message for the caller's own lane dispatch (the
+turn-end handler dispatches from a zero timer, never from inside itself).
 Return (:message-id ID :state STATE :replayed BOOL)."
   (when (and idempotency-key (fleet-store-query1 store "SELECT id, state FROM messages WHERE sender = ? AND idempotency_key = ?" sender idempotency-key))
     (let ((m (fleet-store-query1 store "SELECT id, state FROM messages WHERE sender = ? AND idempotency_key = ?" sender idempotency-key)))
@@ -474,9 +508,117 @@ Return (:message-id ID :state STATE :replayed BOOL)."
                           (list :id id :idempotency-key idempotency-key :sender sender :fleet-id fleet-id :task-id task-id
                                 :target-runtime-id target-runtime-id :origin origin :text text :state state
                                 :brief-revision brief-revision :created-at now :updated-at now)))
-    (fleet-supervisor--dispatch-lane store target-runtime-id)
+    (unless no-dispatch (fleet-supervisor--dispatch-lane store target-runtime-id))
     (let ((m (fleet-store-get store "messages" id)))
       (list :message-id id :state (plist-get m :state) :replayed nil))))
+
+;;;; Context persistence (design note 26)
+
+(defconst fleet-supervisor--context-nudge-key "context-nudge:"
+  "Idempotency-key prefix of the reminder after a stale handoff.")
+(defconst fleet-supervisor--context-reorient-key "context-reorient:"
+  "Idempotency-key prefix of the re-orientation after a compaction.")
+
+(defun fleet-supervisor-context-message-p (m &optional kind)
+  "Non-nil when message M is Fleet's own context message.
+KIND `nudge' or `reorient' narrows it to one of the two.  Both are
+`system' messages from sender \"fleet\" told apart by their idempotency key,
+since the origin set is fixed by the schema."
+  (let ((key (plist-get m :idempotency-key)))
+    (and (equal (plist-get m :origin) "system") (equal (plist-get m :sender) "fleet") (stringp key)
+         (cl-some (lambda (prefix) (string-prefix-p prefix key))
+                  (pcase kind
+                    ('nudge (list fleet-supervisor--context-nudge-key))
+                    ('reorient (list fleet-supervisor--context-reorient-key))
+                    (_ (list fleet-supervisor--context-nudge-key fleet-supervisor--context-reorient-key)))))))
+
+(defun fleet-supervisor--context-file (store rt)
+  "Handoff file runtime RT must keep current, or nil.
+A supervisor's `commander/context.md' in its fleet's artifact root; an
+operator's `progress.md' in its task directory."
+  (if (equal (plist-get rt :role) "operator")
+      (when-let* ((task (and (plist-get rt :task-id) (fleet-store-get store "tasks" (plist-get rt :task-id)))))
+        (expand-file-name "progress.md" (fleet-core-task-dir store task)))
+    (when-let* ((root (plist-get (fleet-store-get store "fleets" (plist-get rt :fleet-id)) :artifact-root)))
+      (expand-file-name "commander/context.md" root))))
+
+(defun fleet-supervisor--turn-mutations (store rt since)
+  "Distinct mutating Fleet operations RT called successfully at or after SINCE.
+Read from the `tool-call' events the RPC layer records for every call."
+  (let ((ops (cdr (assoc (plist-get rt :role) fleet-supervisor-context-mutations)))
+        (found nil))
+    (dolist (row (fleet-store-query store "SELECT payload FROM events WHERE fleet_id = ? AND runtime_id = ? AND kind = 'tool-call' AND created_at >= ? ORDER BY seq"
+                                    (plist-get rt :fleet-id) (plist-get rt :id) since))
+      (let* ((p (fleet-store-unjson (plist-get row :payload))) (op (plist-get p :operation)))
+        (when (and (equal (plist-get p :outcome) "ok") (member op ops))
+          (cl-pushnew op found :test #'equal))))
+    (nreverse found)))
+
+(defun fleet-supervisor--check-context-updated (store rt m ev)
+  "Nudge RT once when its turn on message M changed state but not its handoff.
+EV is the turn-idle observation; its `:submitted-at' is the turn's start.
+The turn answering a nudge is not checked, so a nudge never begets one."
+  (when-let* ((fleet-context-nudge-enabled)
+              ((not (fleet-supervisor-context-message-p m 'nudge)))
+              (start (or (plist-get ev :submitted-at) (plist-get m :created-at)))
+              (start-time (fleet-paths-time-float start))
+              (file (fleet-supervisor--context-file store rt))
+              (ops (fleet-supervisor--turn-mutations store rt start)))
+    (let ((mtime (and (file-exists-p file) (float-time (file-attribute-modification-time (file-attributes file))))))
+      (when (or (null mtime) (< mtime start-time))
+        (let ((name (if (equal (plist-get rt :role) "operator") "progress.md" "commander/context.md")))
+          (fleet-store-transaction store
+            (fleet-store-append-event store :fleet-id (plist-get rt :fleet-id) :task-id (plist-get rt :task-id) :runtime-id (plist-get rt :id)
+                                      :kind "context-stale" :source "fleet"
+                                      :payload (list :message-id (plist-get m :id) :file file :operations (vconcat ops)
+                                                     :turn-started-at start :mtime (and mtime (format-time-string "%Y-%m-%dT%H:%M:%S.%3NZ" mtime t)))))
+          (fleet-supervisor--queue-context-message
+           store rt (concat fleet-supervisor--context-nudge-key (plist-get m :id))
+           (format "Fleet context check: your last turn changed fleet state (%s) but `%s` was not updated (%s). Make a small edit so it matches what you just did, then end your turn. This reminder is sent once and this turn is not checked."
+                   (string-join ops ", ") name file)))))))
+
+(defun fleet-supervisor--usage-tokens (usage)
+  "Numeric `:session-tokens' of USAGE, or nil."
+  (let ((v (plist-get usage :session-tokens)))
+    (cond ((numberp v) v)
+          ((and (stringp v) (string-match-p "\\`[0-9.]+\\'" v)) (string-to-number v)))))
+
+(defun fleet-supervisor--last-session-tokens (store rt)
+  "`session-tokens' of RT's latest `turn-finished' that reported usage, or nil."
+  (cl-some (lambda (row) (fleet-supervisor--usage-tokens (plist-get (fleet-store-unjson (plist-get row :payload)) :usage)))
+           (fleet-store-query store "SELECT payload FROM events WHERE fleet_id = ? AND runtime_id = ? AND kind = 'turn-finished' ORDER BY seq DESC LIMIT 20"
+                              (plist-get rt :fleet-id) (plist-get rt :id))))
+
+(defun fleet-supervisor--check-compaction (store rt m prev-tokens usage)
+  "Re-orient RT once when its context fell as ECA compaction leaves it.
+PREV-TOKENS is the previous turn's `session-tokens', USAGE this turn's
+\(message M's turn, M may be nil).  A fall of more than
+`fleet-supervisor-compaction-drop' queues one `system' message carrying the
+role doctrine and the current handoff (`fleet-core-reorientation-payload').
+The turn on a re-orientation is not itself checked, so a re-orientation
+that triggers another compaction cannot loop."
+  (let ((now (fleet-supervisor--usage-tokens usage)))
+    (when (and now prev-tokens (> prev-tokens 0)
+               (< now (* prev-tokens (- 1 fleet-supervisor-compaction-drop)))
+               (not (and m (fleet-supervisor-context-message-p m 'reorient)))
+               (member (plist-get rt :lifecycle) '("ready")))
+      (let ((key (concat fleet-supervisor--context-reorient-key (or (plist-get m :id) (fleet-paths-uuid)))))
+        (fleet-store-transaction store
+          (fleet-store-append-event store :fleet-id (plist-get rt :fleet-id) :task-id (plist-get rt :task-id) :runtime-id (plist-get rt :id)
+                                    :kind "context-compacted" :source "fleet"
+                                    :payload (list :message-id (plist-get m :id) :from-tokens prev-tokens :to-tokens now)))
+        (fleet-supervisor--queue-context-message store rt key (fleet-core-reorientation-payload store rt))))))
+
+(defun fleet-supervisor--queue-context-message (store rt key text)
+  "Queue Fleet's `system' TEXT for runtime RT under idempotency KEY.
+Not dispatched here: the turn-end handler dispatches the lane from a zero
+timer once the turn is fully observed.  An operator message carries the
+task's brief revision, so a retask cancels it before dispatch."
+  (fleet-supervisor-enqueue store :fleet-id (plist-get rt :fleet-id) :task-id (plist-get rt :task-id)
+                            :target-runtime-id (plist-get rt :id) :origin "system" :sender "fleet"
+                            :idempotency-key key :text text :no-dispatch t
+                            :brief-revision (when-let* ((tid (plist-get rt :task-id)))
+                                              (plist-get (fleet-store-get store "tasks" tid) :brief-revision))))
 
 ;;;; Empty turns
 
@@ -683,6 +825,9 @@ never get here, they already record `turn-empty'/`turn-failed'.  No
 timer, no threshold: the fact exists the moment the turn ends."
   (let ((tid (plist-get rt :task-id)) (rid (plist-get rt :id)))
     (when (and tid
+               ;; Fleet's own context nudge or re-orientation is answered by a file
+               ;; edit, not a status; nobody waits on a reply (design note 26).
+               (not (fleet-supervisor-context-message-p m))
                ;; An urgent message ended this turn on purpose; its sender already knows.
                (zerop (fleet-store-scalar store "SELECT COUNT(*) FROM events WHERE kind = 'turn-interrupt-requested' AND runtime_id = ? AND payload LIKE ?"
                                           rid (format "%%\"in-flight-message-id\":\"%s\"%%" (plist-get m :id))))

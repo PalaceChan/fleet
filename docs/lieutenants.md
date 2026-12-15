@@ -214,8 +214,8 @@ requests. A settled request is evidence for the commander to verify, not user ac
 - **Stop / replace** are per supervisor and non-cascading: `fleet-commander-stop root/child` and
   `fleet-commander-replace root/child` act on the lieutenant only; the root and all operators continue.
   Replacing the root leaves lieutenants running. Claims of a replaced lieutenant's runtime go to
-  `needs-reconciliation` as for any commander. The commander can do the same without the human:
-  when a lieutenant reports that its handoff is written and its context is long, `fleet_lieutenant_replace`
+  `needs-reconciliation` as for any commander. The commander can do the same without the human
+  (when the user asks for a lieutenant refresh, not for context size): `fleet_lieutenant_replace`
   (`fleet-supervisor-replace-lieutenant`) runs the identical stop → reconcile → start sequence as one
   `lieutenant-replace` operation, refused while the lieutenant is mid-turn, and completes as an actionable
   `lieutenant-replaced` / `lieutenant-replace-failed` event for the root.
@@ -258,10 +258,10 @@ requests. A settled request is evidence for the commander to verify, not user ac
   (`fleet-core-external-job-scope`), and a sibling or unrelated root is `forbidden`. Either way it is
   admitted only once every runtime of the registering task is proven stopped; the event is recorded in
   the job's fleet and is not actionable (design note 24).
-- **Long context.** Handoff timing is the supervisor's judgement, for roots and lieutenants alike; a
-  lieutenant writes `context.md`, reports `progress` "ready to be replaced", and the commander calls
-  `fleet_lieutenant_replace`. Fleet has per-turn usage but no window size, so it gives no number yet
-  (see L02 below).
+- **Long context.** ECA compacts a lieutenant's chat automatically, as any runtime's. A lieutenant keeps
+  its own `commander/context.md` current on every state-changing turn; Fleet reminds it once when a turn
+  changed state without touching the file, and resends its doctrine and `context.md` after an observed
+  compaction (design note 26). Replacement is for refreshing doctrine or Fleet, not for size.
 
 ## 6. Dashboard
 
@@ -279,14 +279,8 @@ model-routing policy for lieutenants.
 
 Deferred (revisit after v1 ships; add to `TODO.md` if still wanted):
 
-- **L02 — Context-size hint in wake messages** · **easy–medium**. Fleet records each finished turn's
-  `usage` (telemetry) but a supervisor never sees its own token count, so "context is getting long" is
-  a guess. Proposal: an optional per-model (or single) `context_tokens` threshold in `config.json`;
-  when a supervisor's last observed usage exceeds it, `fleet-supervisor--wake-text` appends one line
-  ("your last turn reported N tokens; write your handoff and report ready-to-replace"). Decision left
-  with the model; Fleet supplies the number. Caveats from `known-gaps.md`: usage is sometimes absent
-  (no hint then, never a false one) and Fleet does not know window sizes, hence an owner threshold.
-  Decide where the threshold lives before implementing; test with fake usage.
+- **L02 — Context-size hint in wake messages** · superseded by design note 26: context size is bounded
+  by ECA's own compaction, and Fleet re-orients a supervisor after it instead of asking it to hand off.
 - **Structured request bodies** (acceptance, constraints, authority as fields). v1 keeps the brief in
   prose, as commander→operator briefs are.
 - **Cancel semantics.** v1 cancels by follow-up message asking the lieutenant to stop and settle

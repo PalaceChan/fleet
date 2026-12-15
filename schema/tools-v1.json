@@ -148,7 +148,7 @@
     {
       "name": "fleet_lieutenant_replace",
       "roles": ["commander"],
-      "description": "Give a lieutenant a fresh runtime: verified stop of its current one, then a successor booted with its commander/context.md handoff and snapshot. Its operators, its open requests and everything else continue. Use it when a lieutenant reports that its context is getting long (it writes its handoff first and ends its turn); refused while the lieutenant is mid-turn (runtime-busy). Returns an operation id; completion arrives as a lieutenant-replaced or lieutenant-replace-failed event (do not poll).",
+      "description": "Give a lieutenant a fresh runtime: verified stop of its current one, then a successor booted with its commander/context.md handoff and snapshot. Its operators, its open requests and everything else continue. Use it when the user asks for a lieutenant refresh (new doctrine or Fleet code), not for context size, which ECA compaction bounds; refused while the lieutenant is mid-turn (runtime-busy). Returns an operation id; completion arrives as a lieutenant-replaced or lieutenant-replace-failed event (do not poll).",
       "inputSchema": {"type": "object", "required": ["idempotency_key", "lieutenant"], "properties": {"idempotency_key": {"type": "string"}, "lieutenant": {"type": "string", "description": "Lieutenant name (as listed) or fleet id."}}, "additionalProperties": false}
     },
     {

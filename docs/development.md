@@ -31,6 +31,7 @@ All Lisp is under [`lisp/`](../lisp/); tests under [`tests/`](../tests/).
 | Owner configuration `config.json`: model policy (rules, default, ask-first gate, fallback) and lieutenant declarations | `fleet-policy.el` (pure; applied by core and supervisor) | `fleet-policy-tests.el`, policy cases in core/supervisor suites; [quickstart](../quickstart.md) |
 | Lieutenants: child fleets, selectors, effective role, delegation requests/reports, whole-fleet park | `fleet-core.el` (identity, boot, park), `fleet-supervisor.el` (`fleet-supervisor-delegate/-report`), `fleet.el` (start with root) | lieutenant cases in core/supervisor/dashboard suites; [plan and tracker](lieutenants.md) |
 | Ownership, delivery lanes, wake batches, receipts | `fleet-supervisor.el` | `fleet-supervisor-tests.el`; design §6/§8/§9 |
+| Stale-handoff nudge, re-orientation after compaction | `fleet-supervisor.el`, `fleet-core-reorientation-payload` | `fleet-context-tests.el`; design note 26 |
 | ECA wire events, frontend advice, model/variant pinning | `fleet-eca.el` | `fleet-eca-tests.el`, `tests/fake_eca.py`, redacted fixtures; [integration](eca-compatibility.md) |
 | systemd launch/stop and cgroup proof | `fleet-runtime.el` | `fleet-runtime-tests.el`; design §6 |
 | Worktree ownership, Git preservation/removal evidence | `fleet-git.el` | `fleet-git-tests.el`; design §11 |

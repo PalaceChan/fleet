@@ -1743,13 +1743,15 @@ Composed exactly once, by `fleet-core-commander-boot-payload'."
                                    (if rt (plist-get rt :lifecycle) "none") open)))
                        lts ""))))
 
-(defun fleet-core-commander-boot-payload (store fleet rt &optional recovery-summary)
+(defun fleet-core-commander-boot-payload (store fleet rt &optional recovery-summary no-snapshot)
   "Self-contained boot message for a commander runtime RT of FLEET.
 A lieutenant (FLEET has a parent) gets the commander doctrine plus the
-lieutenant overlay and its charter; a root gets its lieutenants listed."
+lieutenant overlay and its charter; a root gets its lieutenants listed.
+NO-SNAPSHOT leaves out the snapshot (and RECOVERY-SUMMARY), for the
+re-orientation after a compaction: the runtime can call `fleet_snapshot'."
   (let* ((root (plist-get fleet :artifact-root))
          (parent (and (plist-get fleet :parent-id) (fleet-store-get store "fleets" (plist-get fleet :parent-id))))
-         (snap (fleet-store-snapshot store (plist-get fleet :id))))
+         (snap (unless no-snapshot (fleet-store-snapshot store (plist-get fleet :id)))))
     (concat (fleet-core--prompt "commander")
             (when parent (concat "\n\n" (fleet-core--prompt "lieutenant")))
             "\n\n## Your fleet\n"
@@ -1764,8 +1766,8 @@ lieutenant overlay and its charter; a root gets its lieutenants listed."
                       (plist-get fleet :name) (plist-get parent :name) (plist-get parent :id) (plist-get fleet :charter)))
             (unless parent (fleet-core--lieutenants-section store fleet))
             (fleet-core--models-section store rt)
-            (when recovery-summary (concat "\n## Recovery summary\n" recovery-summary "\n"))
-            "\n## Current snapshot\n```json\n" (fleet-store-json (fleet-core--compact-snapshot snap)) "\n```\n"
+            (when (and recovery-summary (not no-snapshot)) (concat "\n## Recovery summary\n" recovery-summary "\n"))
+            (when snap (concat "\n## Current snapshot\n```json\n" (fleet-store-json (fleet-core--compact-snapshot snap)) "\n```\n"))
             (let ((about (fleet-paths-read-file (expand-file-name "about.md" root))))
               (when about (concat "\n## about.md\n" about)))
             (let ((ctx (fleet-paths-read-file (expand-file-name "commander/context.md" root))))
@@ -1860,6 +1862,21 @@ A lieutenant's done task still owed a report upstream carries
                       (plist-get task :base-ref) (plist-get task :base-oid) (plist-get task :remote) (plist-get task :target-ref) (plist-get task :delivery-mode)))
             "\n## Brief (immutable revision)\n" (or brief "(brief missing — stop and report blocked)")
             "\n\n## Prior progress\n" (or progress "(none)") "\n")))
+
+(defun fleet-core-reorientation-payload (store rt)
+  "Re-orientation message for runtime RT after ECA compacted its chat.
+The role doctrine arrives as the boot chat message, not the system prompt,
+so after a compaction it survives only as the summary's paraphrase.  This
+resends it from the boot builders: a supervisor gets its doctrine and the
+current `commander/context.md' without the snapshot; an operator gets its
+doctrine, the current brief revision and `progress.md'."
+  (concat "# Fleet re-orientation\n\n"
+          "ECA compacted this chat. Fleet resends your role doctrine and your handoff file below, as they are now; "
+          "they replace what the compaction summary says about them. Continue from where the file says you are. "
+          "If nothing is pending, end your turn without further work.\n\n"
+          (if (equal (plist-get rt :role) "operator")
+              (fleet-core-operator-boot-payload store (fleet-store-get store "tasks" (plist-get rt :task-id)) rt)
+            (fleet-core-commander-boot-payload store (fleet-store-get store "fleets" (plist-get rt :fleet-id)) rt nil t))))
 
 ;;;; Operation: task-start
 
