@@ -208,6 +208,39 @@ revision and `progress.md'."
             (should (string-match-p (regexp-quote "Goal: verify the widget.") text))
             (should (string-match-p "PROGRESS-MARKER" text))))))))
 
+(ert-deftest fleet-supervisor-context-messages-never-count-as-unreported ()
+  "A nudge or re-orientation answered by a file edit alone records no
+`turn-unreported': nobody waits on a status for it.  The reported check
+itself is exercised directly, so the guard holds whichever origins
+`fleet-supervisor--on-message-finished' sends to it (the condition-waits
+change adds `system'); an ordinary `system' message without a context key
+still counts, showing the exclusion is the guard and not the origin."
+  (fleet-sup-test-with
+    (let* ((fid (fleet-core-test-fleet store)) (_cid (fleet-sup-test-commander store fid))
+           (tid (plist-get (fleet-core-test-study store fid) :id)))
+      (fleet-core-set-supervision store fid nil)
+      (fleet-sup-test-settle)
+      (fleet-core-test-start store tid)
+      (fleet-sup-test-settle)
+      (let* ((rid (fleet-core-test-runtime store tid)) (rt (fleet-store-get store "runtimes" rid))
+             (queue (lambda (key)
+                      (fleet-store-get store "messages"
+                                       (plist-get (fleet-supervisor-enqueue store :fleet-id fid :task-id tid :target-runtime-id rid
+                                                                            :origin "system" :sender "fleet" :idempotency-key key
+                                                                            :text "x" :no-dispatch t)
+                                                  :message-id))))
+             (unreported (lambda () (fleet-ctx-test-count store "turn-unreported"))))
+        (let ((nudge (funcall queue "context-nudge:m1")) (re (funcall queue "context-reorient:m2"))
+              (plain (funcall queue "wait-deadline:w1")))
+          (should (fleet-supervisor-context-message-p nudge))
+          (should (fleet-supervisor-context-message-p re))
+          (should-not (fleet-supervisor-context-message-p plain))
+          (fleet-supervisor--check-turn-reported store rt nudge)
+          (fleet-supervisor--check-turn-reported store rt re)
+          (should (= 0 (funcall unreported)))
+          (fleet-supervisor--check-turn-reported store rt plain)
+          (should (= 1 (funcall unreported))))))))
+
 (ert-deftest fleet-supervisor-context-doctrine-keeps-handoff-current-not-replace-for-size ()
   "Every role is told to keep its handoff current each state-changing turn and
 that it is what survives ECA's compaction; replacement is no longer offered

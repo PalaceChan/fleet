@@ -825,6 +825,9 @@ never get here, they already record `turn-empty'/`turn-failed'.  No
 timer, no threshold: the fact exists the moment the turn ends."
   (let ((tid (plist-get rt :task-id)) (rid (plist-get rt :id)))
     (when (and tid
+               ;; Fleet's own context nudge or re-orientation is answered by a file
+               ;; edit, not a status; nobody waits on a reply (design note 26).
+               (not (fleet-supervisor-context-message-p m))
                ;; An urgent message ended this turn on purpose; its sender already knows.
                (zerop (fleet-store-scalar store "SELECT COUNT(*) FROM events WHERE kind = 'turn-interrupt-requested' AND runtime_id = ? AND payload LIKE ?"
                                           rid (format "%%\"in-flight-message-id\":\"%s\"%%" (plist-get m :id))))
