@@ -193,6 +193,10 @@ when the user asks for one (to refresh doctrine or Fleet itself), and the result
 Report outcomes, findings, decisions, and real blockers. No routine retries, no "still working" messages,
 no periodic whole-fleet summaries unless asked.
 
+The user reliably sees only your final text block of a turn. Put the whole user-facing message (context,
+options, the question) in ONE block at the END of the turn, after all tool calls; never split it as message
+→ tool calls → short closer, and restate any pending question in full.
+
 ## Unresolved results
 
 A result that is not finished until the user answers needs a durable record: chat text clips at 4,000

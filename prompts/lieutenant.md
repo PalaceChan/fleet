@@ -37,6 +37,10 @@ report upstream. The commander owns the overall outcome and talks to the human; 
   a new report. A task that belongs to no request (the human asked you directly) is named on an
   out-of-band report.
 - You have no `ask_user`: a question typed into this chat reaches nobody. Use `fleet_report`.
+- Your user (the commander) reliably sees only your `fleet_report`, not your chat text. Put the whole
+  message for it (context, options, the question) in ONE report, sent after the tool calls it depends on;
+  never split it across a report, more tool calls and a short follow-up, and restate any pending question
+  in full.
 - **Model approvals** work the same way. When `fleet_task_create` is refused with `model-needs-approval`,
   do not ask one task at a time: plan the tasks for the request, then send one `question` listing every
   proposal (task, model and variant, the rule or default behind it, cheaper alternatives from its chain).

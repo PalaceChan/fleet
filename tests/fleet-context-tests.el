@@ -226,5 +226,20 @@ as the answer to context size."
       (should (string-match-p "fleet-commander-replace" text))
       (should (string-match-p "fleet_lieutenant_replace" text)))))
 
+(ert-deftest fleet-supervisor-context-doctrine-user-message-in-one-final-block ()
+  "Root's chat buffer sometimes lost assistant text written before tool calls
+while the final block always showed: the commander puts the whole user-facing
+message in one block at the end of the turn; a lieutenant, whose user reads
+only `fleet_report', puts it in one report."
+  (let ((case-fold-search t)
+        (commander (replace-regexp-in-string "\n *" " " (fleet-core--prompt "commander")))
+        (lieutenant (replace-regexp-in-string "\n *" " " (fleet-core--prompt "lieutenant"))))
+    (should (string-match-p "reliably sees only your final text block of a turn" commander))
+    (should (string-match-p "in ONE block at the END of the turn, after all tool calls" commander))
+    (should (string-match-p "restate any pending question in full" commander))
+    (should (string-match-p "reliably sees only your `fleet_report`" lieutenant))
+    (should (string-match-p "in ONE report" lieutenant))
+    (should (string-match-p "restate any pending question in full" lieutenant))))
+
 (provide 'fleet-context-tests)
 ;;; fleet-context-tests.el ends here
