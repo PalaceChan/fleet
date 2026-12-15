@@ -609,7 +609,8 @@ Only when the lane is free and admission holds."
 The kinds `fleet-core-task-status' appends for phases done, failed,
 blocked and needs-decision (actionable: they wake the commander by
 themselves) and paused (not actionable, but a declared durable wait whose
-deadline or probe brings the task back to its operator).  `task-working' is deliberately absent: an
+deadline or probe brings the task back to its operator).  `task-working'
+is deliberately absent: an
 operator that answers a follow-up with a bare `working' and goes quiet is
 exactly the silent reply this check exists for (stall study cbb881f0,
 section 7.1).")
