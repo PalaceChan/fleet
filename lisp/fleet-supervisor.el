@@ -13,8 +13,9 @@
 ;;    dispatched only when the §9.2 admission rule holds; one bounded
 ;;    reminder per batch, then hold for a human.
 ;;
-;; Nothing here polls a model.  Timers only expire declared waits and start
-;; due condition-wait probes (both owned by fleet-core).
+;; Nothing here polls a model.  Timers only expire declared waits, start
+;; due condition-wait probes (both owned by fleet-core), and re-kick fleets
+;; held by the wake cap.
 
 ;;; Code:
 
@@ -35,11 +36,32 @@
 (defvar fleet-supervisor--wait-timer nil)
 (defvar fleet-supervisor--kick-timers (make-hash-table :test 'equal) "fleet-id -> coalescing timer.")
 (defvar fleet-supervisor--wake-incident (make-hash-table :test 'equal) "fleet-id -> reason blocking auto wake retry.")
+(defvar fleet-supervisor--wake-capped (make-hash-table :test 'equal)
+  "fleet-id -> float time its supervisor's wake cap next admits a wake.
+Set when admission returns `wake-rate-capped', cleared on any other outcome.
+The tick re-kicks these fleets; the dashboard shows the time.")
 (defvar fleet-supervisor-change-hook nil "Run after committed state changes; the dashboard subscribes.")
 
 (defconst fleet-supervisor-wait-tick-sec 30
-  "Interval for declared-wait checks: deadline expiry and due condition-wait probes.")
+  "Interval of the supervisor tick: wait expiry, due probes, wake-cap re-kicks.")
 (defconst fleet-supervisor-wake-batch-limit 25 "Receipts claimed per wake message.")
+
+(defcustom fleet-supervisor-wake-cap-per-hour 12
+  "Most automatic wakes one supervisor runtime gets per rolling hour.
+A backstop against a runaway wake loop, not a rate to tune for: every
+wake costs the commander or lieutenant a model turn.  When the runtime
+already received this many `wake'/`reminder' messages in the last
+`fleet-supervisor-wake-cap-window-sec' seconds, admission returns
+`wake-rate-capped'.  Receipts stay pending, nothing is dropped, and the
+supervisor tick re-kicks the fleet so the next admitted wake claims them as
+one batch (at most `fleet-supervisor-wake-batch-limit').  Human and
+commander messages are lane messages, not wakes, and are never capped.
+nil or 0 disables the cap.  History (design report wake-cost §3.4): median
+4 wakes per busy supervisor-hour, p90 11, max 24."
+  :type '(choice (const :tag "No cap" nil) integer) :group 'fleet)
+
+(defconst fleet-supervisor-wake-cap-window-sec 3600
+  "Rolling window of `fleet-supervisor-wake-cap-per-hour', in seconds.")
 (defconst fleet-supervisor-empty-turn-retries 1
   "How many times a message whose turn produced nothing is resent as is.
 An empty turn (accepted, then idle with no text, no tool call and no
@@ -195,11 +217,14 @@ CALLBACK gets a mode plist."
           (run-with-timer fleet-supervisor-wait-tick-sec fleet-supervisor-wait-tick-sec #'fleet-supervisor--tick))))
 
 (defun fleet-supervisor--tick ()
-  "Periodic: expire declared waits, then start the condition-wait probes due.
+  "Periodic: expire declared waits, start due condition-wait probes, rekick.
 Expiry runs first so a wait past its horizon is closed once and never
 probed again.  Core owns both facts and hands them to the operator (or, if
 it cannot be reached, to the supervisor as an actionable event); this only
-ticks and kicks.  Never sends a wake by itself."
+ticks and kicks.  Never sends a wake by itself.  Also re-kicks fleets held
+by the wake cap once their window admits a wake again (see
+`fleet-supervisor--rekick-capped').  Each step has its own error guard so
+one failing step does not skip the others."
   (when (and fleet-supervisor--store (fleet-supervisor-owner-p))
     (condition-case err
         (when (> (fleet-core-expire-waits fleet-supervisor--store) 0)
@@ -207,7 +232,10 @@ ticks and kicks.  Never sends a wake by itself."
       (error (message "fleet-supervisor: tick error: %s" (error-message-string err))))
     (condition-case err
         (fleet-core-run-due-probes fleet-supervisor--store)
-      (error (message "fleet-supervisor: probe tick error: %s" (error-message-string err))))))
+      (error (message "fleet-supervisor: probe tick error: %s" (error-message-string err))))
+    (condition-case err
+        (fleet-supervisor--rekick-capped fleet-supervisor--store)
+      (error (message "fleet-supervisor: wake-cap rekick error: %s" (error-message-string err))))))
 
 (defun fleet-supervisor--on-operator-message (runtime-id)
   "Dispatch RUNTIME-ID's lane soon: core queued a `system' message for it.
@@ -220,6 +248,24 @@ dispatch out of the caller's transaction and process filter."
                                   (when (eq store fleet-supervisor--store)
                                     (fleet-supervisor--dispatch-lane store runtime-id))
                                 (error (message "fleet-supervisor: system message dispatch failed: %s" (error-message-string err)))))))))
+
+(defun fleet-supervisor--rekick-capped (store)
+  "Kick every fleet held by the wake cap whose cap now admits a wake.
+The time is recomputed from STORE rather than trusted from the table, so a
+changed `fleet-supervisor-wake-cap-per-hour' or a replaced commander takes
+effect at the next tick.  The kick is the ordinary coalesced admission; any
+other blocker then applies and clears the entry."
+  (let ((now (float-time)) (due nil))
+    (maphash (lambda (fid _until)
+               (let* ((rid (plist-get (fleet-store-get store "fleets" fid) :commander-runtime-id))
+                      (until (fleet-supervisor-wake-cap-until store rid now)))
+                 (if (or (null until) (<= until now))
+                     (push fid due)
+                   (puthash fid until fleet-supervisor--wake-capped))))
+             fleet-supervisor--wake-capped)
+    (dolist (fid due)
+      (remhash fid fleet-supervisor--wake-capped)
+      (fleet-supervisor-kick fid 'wake-cap))))
 
 (defun fleet-supervisor--on-actionable-event (fleet-id _event-id _kind)
   "Schedule a wake admission for FLEET-ID after an actionable event.
@@ -234,6 +280,7 @@ operations journal are delivered without waiting for an unrelated kick."
   (when fleet-supervisor--wait-timer (cancel-timer fleet-supervisor--wait-timer) (setq fleet-supervisor--wait-timer nil))
   (maphash (lambda (_k tm) (cancel-timer tm)) fleet-supervisor--kick-timers)
   (clrhash fleet-supervisor--kick-timers)
+  (clrhash fleet-supervisor--wake-capped)
   (when fleet-supervisor--store (fleet-store-close fleet-supervisor--store))
   (setq fleet-supervisor--store nil fleet-core-event-sink nil fleet-core-operator-message-sink nil fleet-eca-human-sink nil))
 
@@ -732,13 +779,42 @@ Otherwise return a symbol naming the blocker."
      ((fleet-eca-draft conn) 'human-draft)
      ((> (fleet-store-scalar store "SELECT COUNT(*) FROM messages WHERE target_runtime_id = ? AND state = 'queued'" rid) 0) 'queued-messages-first)
      ((= 0 (fleet-store-scalar store "SELECT COUNT(*) FROM event_receipts WHERE fleet_id = ? AND state IN ('pending','needs-reconciliation')" fleet-id)) 'nothing-pending)
+     ;; Last, so it only ever names a supervisor that would otherwise be woken.
+     ((fleet-supervisor-wake-cap-until store rid) 'wake-rate-capped)
      (t nil))))
+
+(defun fleet-supervisor-wake-cap-until (store rid &optional now)
+  "Float time at which supervisor runtime RID's wake cap admits a wake, or nil.
+nil when the cap is off (`fleet-supervisor-wake-cap-per-hour' nil or 0) or
+RID received fewer `wake'/`reminder' messages than the cap within the last
+`fleet-supervisor-wake-cap-window-sec' before NOW (default: the current
+time).  Otherwise the cap-th newest of those messages leaving the window is
+when the next wake fits.  Every such message counts, delivered or not:
+the cap bounds Fleet's attempts, and nothing it holds back is lost."
+  (let ((cap fleet-supervisor-wake-cap-per-hour)
+        (now (or now (float-time))))
+    (when (and rid (integerp cap) (> cap 0))
+      (let* ((since (format-time-string "%Y-%m-%dT%H:%M:%S.%3NZ" (- now fleet-supervisor-wake-cap-window-sec) t))
+             (nth-newest (fleet-store-scalar store "SELECT created_at FROM messages WHERE target_runtime_id = ? AND origin IN ('wake','reminder') AND created_at >= ? ORDER BY created_at DESC LIMIT 1 OFFSET ?"
+                                             rid since (1- cap)))
+             (until (and nth-newest (fleet-paths-time-float nth-newest)
+                         (+ (fleet-paths-time-float nth-newest) fleet-supervisor-wake-cap-window-sec))))
+        (and until (> until now) until)))))
+
+(defun fleet-supervisor-wake-capped-until (fleet-id)
+  "Float time FLEET-ID's capped wake is next admitted, or nil when not capped.
+As of the last admission or tick; for display only."
+  (gethash fleet-id fleet-supervisor--wake-capped))
 
 (defun fleet-supervisor-admit-wake (store fleet-id)
   "Claim pending receipts of FLEET-ID into one batch and queue a single wake.
 The wake message is queued only if admitted.
 Returns the message id or the blocker symbol."
   (let ((blocker (fleet-supervisor-wake-admission store fleet-id)))
+    (if (eq blocker 'wake-rate-capped)
+        (puthash fleet-id (fleet-supervisor-wake-cap-until store (plist-get (fleet-store-get store "fleets" fleet-id) :commander-runtime-id))
+                 fleet-supervisor--wake-capped)
+      (remhash fleet-id fleet-supervisor--wake-capped))
     (if blocker
         (progn (fleet-supervisor--changed fleet-id) blocker)
       (let* ((fleet (fleet-store-get store "fleets" fleet-id))

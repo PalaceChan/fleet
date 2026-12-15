@@ -149,6 +149,35 @@ needs-decision and fleet_report); the commander keeps it."
     (dolist (o (list commander lieutenant operator))
       (should (equal (plist-get (plist-get (plist-get o :mcpServers) :fleet) :command) fleet-python-executable)))))
 
+(ert-deftest fleet-core-eca-overlay-sets-context-settings-per-role ()
+  "Supervisors (commander, lieutenant) get autoCompactPercentage 20 and the
+1-hour Anthropic cache; operators get 40 and no cacheRetention key; a nil
+defcustom omits its key so ECA's default (or the owner's config) applies."
+  (let ((parse (lambda (role) (fleet-store-unjson (fleet-core--role-config-overlay role)))))
+    (let ((fleet-supervisor-auto-compact-percentage 20)
+          (fleet-operator-auto-compact-percentage 40)
+          (fleet-supervisor-cache-retention "long"))
+      (dolist (role '("commander" "lieutenant"))
+        (let ((o (funcall parse role)))
+          (should (eql 20 (plist-get o :autoCompactPercentage)))
+          (should (equal "long" (plist-get (plist-get (plist-get o :providers) :anthropic) :cacheRetention)))))
+      (let ((o (funcall parse "operator")))
+        (should (eql 40 (plist-get o :autoCompactPercentage)))
+        (should-not (plist-member o :providers)))
+      ;; The JSON text itself: nested object, not a flattened key.
+      (should (string-match-p "\"providers\":{\"anthropic\":{\"cacheRetention\":\"long\"}}"
+                              (fleet-core--role-config-overlay "commander"))))
+    (let ((fleet-supervisor-auto-compact-percentage nil)
+          (fleet-operator-auto-compact-percentage nil)
+          (fleet-supervisor-cache-retention nil))
+      (dolist (role '("commander" "lieutenant" "operator"))
+        (let ((o (funcall parse role)))
+          (should-not (plist-member o :autoCompactPercentage))
+          (should-not (plist-member o :providers))
+          ;; The rest of the overlay is unchanged.
+          (should (plist-get o :mcpServers))
+          (should (plist-get o :disabledTools)))))))
+
 (ert-deftest fleet-core-lieutenant-is-a-child-fleet-with-selector-and-effective-role ()
   "A lieutenant is created under a root with a charter, resolves as root/child,
 cannot nest, needs a charter, and its commander runtime acts as a lieutenant."

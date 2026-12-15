@@ -16,6 +16,7 @@
            (fleet-supervisor--fenced nil)
            (fleet-supervisor--kick-timers (make-hash-table :test 'equal))
            (fleet-supervisor--wake-incident (make-hash-table :test 'equal))
+           (fleet-supervisor--wake-capped (make-hash-table :test 'equal))
            (fleet-core-event-sink #'fleet-supervisor-handle-event)
            (fleet-core-operator-message-sink #'fleet-supervisor--on-operator-message)
            (fleet-eca-human-sink #'fleet-supervisor--human-sink)
@@ -945,6 +946,69 @@ that just ends, or one the owner stops, still does."
         (should (equal '("bogus") (plist-get r :unknown)))
         (should (equal "finished" (plist-get (fleet-store-query1 store "SELECT state FROM wake_batches WHERE fleet_id = ?" fid) :state)))
         (should (= 0 (fleet-store-scalar store "SELECT COUNT(*) FROM event_receipts WHERE fleet_id = ? AND state <> 'acknowledged'" fid)))))))
+
+(ert-deftest fleet-supervisor-wake-cap-holds-receipts-batches-and-rekicks-on-tick ()
+  "At `fleet-supervisor-wake-cap-per-hour' wakes in the window, admission is
+`wake-rate-capped': receipts stay pending, nothing is dropped, a human message
+still goes through, and once the oldest wake leaves the window the tick
+re-kicks and one wake claims every held receipt.  nil or 0 disables it."
+  (fleet-sup-test-with
+    (let* ((fleet-supervisor-wake-cap-per-hour 2)
+           (fid (fleet-core-test-fleet store)) (cid (fleet-sup-test-commander store fid))
+           (conn (fleet-eca-conn cid))
+           (tids (mapcar (lambda (n) (plist-get (fleet-core-test-study store fid n) :id)) '("a" "b" "c" "d")))
+           (block-task (lambda (tid) (fleet-core-task-status store :runtime-id (fleet-core-test-runtime store tid) :phase "blocked" :detail "x")
+                    (fleet-sup-test-settle)))
+           (count-receipts (lambda (state) (fleet-store-scalar store "SELECT COUNT(*) FROM event_receipts WHERE fleet_id = ? AND state = ?" fid state)))
+           (ack-and-finish (lambda ()
+                             (fleet-supervisor-ack store :fleet-id fid :outcome "handled" :actor (fleet-core-actor-commander fid)
+                                                   :receipt-ids (mapcar (lambda (r) (plist-get r :id))
+                                                                        (fleet-store-query store "SELECT id FROM event_receipts WHERE fleet_id = ? AND state = 'claimed'" fid)))
+                             (fleet-test-fake-finish conn) (fleet-sup-test-settle))))
+      (fleet-sup-test-settle)
+      (dolist (tid tids) (fleet-core-test-start store tid))
+      (setq fleet-test-fake-turn 'busy)
+      ;; Two wakes fit the cap.
+      (funcall block-task (nth 0 tids)) (funcall ack-and-finish)
+      (funcall block-task (nth 1 tids)) (funcall ack-and-finish)
+      (should (= 2 (length (fleet-sup-test-wakes store fid t))))
+      ;; The third and fourth events are held, not dropped.
+      (funcall block-task (nth 2 tids))
+      (funcall block-task (nth 3 tids))
+      (should (= 2 (length (fleet-sup-test-wakes store fid t))))
+      (should (eq 'wake-rate-capped (fleet-supervisor-wake-admission store fid)))
+      (should (= 2 (funcall count-receipts "pending")))
+      (let ((until (fleet-supervisor-wake-capped-until fid))
+            (oldest (fleet-paths-time-float (plist-get (car (fleet-sup-test-wakes store fid t)) :created-at))))
+        (should until)
+        (should (< (abs (- until (+ oldest fleet-supervisor-wake-cap-window-sec))) 1)))
+      ;; The cap off: nil or 0 admits.
+      (dolist (off '(nil 0))
+        (let ((fleet-supervisor-wake-cap-per-hour off))
+          (should (null (fleet-supervisor-wake-admission store fid)))))
+      ;; A human message is not a wake: dispatched while capped.
+      (should (fleet-supervisor--human-sink conn '(:text "hello while capped")))
+      (fleet-sup-test-settle)
+      (should (equal (plist-get (car fleet-test-fake-submissions) :text) "hello while capped"))
+      (fleet-test-fake-finish conn) (fleet-sup-test-settle)
+      (should (eq 'wake-rate-capped (fleet-supervisor-wake-admission store fid)))
+      ;; A tick inside the window sends nothing.
+      (fleet-supervisor--tick) (fleet-sup-test-settle)
+      (should (= 2 (length (fleet-sup-test-wakes store fid t))))
+      (should (= 2 (funcall count-receipts "pending")))
+      ;; The oldest wake leaves the window: the tick re-kicks, one wake carries both.
+      (fleet-store-transaction store
+        (fleet-store-exec store "UPDATE messages SET created_at = '2000-01-01T00:00:00.000Z' WHERE id = ?"
+                          (plist-get (car (fleet-sup-test-wakes store fid t)) :id)))
+      (fleet-supervisor--tick) (fleet-sup-test-settle)
+      (let ((wakes (fleet-sup-test-wakes store fid t)))
+        (should (= 3 (length wakes)))
+        (should (string-match-p "task `c`" (plist-get (car (last wakes)) :text)))
+        (should (string-match-p "task `d`" (plist-get (car (last wakes)) :text))))
+      (should (= 0 (funcall count-receipts "pending")))
+      (should (= 2 (funcall count-receipts "claimed")))
+      (should (= 1 (fleet-store-scalar store "SELECT COUNT(DISTINCT batch_id) FROM event_receipts WHERE fleet_id = ? AND state = 'claimed'" fid)))
+      (should-not (fleet-supervisor-wake-capped-until fid)))))
 
 (ert-deftest fleet-supervisor-rejected-wake-releases-claims-and-blocks-retry ()
   (fleet-sup-test-with

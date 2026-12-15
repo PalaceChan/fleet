@@ -72,13 +72,25 @@ and on `unload-feature`. Non-Fleet buffers/sessions take the original code path 
 
 ## Configuration and environment facts
 
-- Config waterfall (verified against docs and behavior): `ECA_CONFIG` env > `~/.config/eca/config.json` >
-  `.eca/config.json` > `extraConfigs`, deep-merged. `--config-file` **replaces** discovery and is not used.
+- Config waterfall (eca.dev/config/introduction "Merge order", verified against behavior), lowest to
+  highest priority: built-in defaults < `initializationOptions` < `ECA_CONFIG` env < `~/.config/eca/config.json`
+  < `.eca/config.json` (per workspace root) < `extraConfigs`. Deep merge: nested maps merge recursively;
+  scalars and arrays from a higher layer replace. `--config-file` **replaces** discovery and is not used.
+  (The 0.163.0 binary's own waterfall docstring omits the global file; the published order is the contract.)
 - Fleet passes a per-runtime `ECA_CONFIG` overlay: `mcpServers.fleet` (the bridge) and
   `disabledTools: ["eca__spawn_agent"]` for the commander, `["eca__spawn_agent", "eca__ask_user"]` for
   operators (their question channel is `fleet_status needs-decision`; a native `ask_user` parks the turn on a
   human-only `chat/askQuestion` the commander cannot answer). The MCP entry is therefore invisible to
   ordinary sessions; `M-x fleet-install-mcp` is optional.
+- The overlay also carries context settings (`fleet-core--role-config-overlay`): `autoCompactPercentage`
+  (`fleet-supervisor-auto-compact-percentage` 20 for commanders and lieutenants,
+  `fleet-operator-auto-compact-percentage` 40 for operators) and, for commanders and lieutenants only,
+  `providers.anthropic.cacheRetention` (`fleet-supervisor-cache-retention` `"long"`, the 1-hour prompt cache;
+  ECA ≥ 0.124.1, direct Anthropic API only). A nil defcustom omits the key. Because `ECA_CONFIG` sits
+  **below** the global and project files, the owner's other `providers` entries are kept (deep merge), and a
+  value the owner sets for the same key in `~/.config/eca/config.json` or a workspace `.eca/config.json` wins
+  over Fleet's, for every role. A per-agent `autoCompactPercentage` in the owner's agent config also wins
+  over the global one (0.163.0 binary docstring). Both keys are present in the 0.163.0 binary.
 - `XDG_CACHE_HOME` is honored: the server writes `<cache>/eca/<workspace-hash>/chats` and `models-dev.json`.
   Fleet sets it to `~/.cache/fleet/eca/<runtime-uuid>`.
 - The server logs `[MCP] Started MCP server fleet` on stderr when the overlay is applied (native test).

@@ -360,11 +360,13 @@ The provider prefix is dropped unless FULL; the peek view shows full ids."
                     (t "supervision paused")))
          (model (fleet-dashboard-model-label (plist-get fleet :commander)))
          (requests (length (plist-get fleet :open-requests)))
-         (line (format "%s%s %s - %s %s%s · %s · wakes %d%s · %s"
+         (capped (fleet-supervisor-wake-capped-until (plist-get fleet :id)))
+         (line (format "%s%s %s - %s %s%s · %s · wakes %d%s%s · %s"
                        (if parent "  " "") (if parent "↳" "Fleet") (plist-get fleet :name)
                        (if parent "lieutenant" "commander") (car cmd)
                        (if (string-empty-p model) "" (format " [%s]" model))
                        sup (plist-get fleet :queued-wakes)
+                       (if capped (format-time-string " (wake-rate-capped until %H:%M)" capped) "")
                        (if (> requests 0) (format " · %d open request%s" requests (if (= requests 1) "" "s")) "")
                        (fleet-dashboard--tally fleet projections)))
          (beg (point)))

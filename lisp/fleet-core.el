@@ -1541,14 +1541,52 @@ commander keeps `eca__ask_user' because its questions are for the human."
       (vector "eca__spawn_agent")
     (vector "eca__spawn_agent" "eca__ask_user")))
 
+(defcustom fleet-supervisor-auto-compact-percentage 20
+  "ECA `autoCompactPercentage' for supervisors (root commanders and lieutenants).
+ECA compacts a chat after a response once its context use crosses this
+percentage of the model's limit; ECA's own default is 75.  20 keeps a
+supervisor near 200k tokens on today's 1M windows, so each wake re-reads a
+small context.  nil omits the key and leaves ECA's default (or the owner's
+own ECA config) in charge.  Applies to runtimes launched afterwards."
+  :type '(choice (const :tag "ECA default" nil) integer) :group 'fleet)
+
+(defcustom fleet-operator-auto-compact-percentage 40
+  "ECA `autoCompactPercentage' for operators.
+Higher than the supervisors' because an operator's context is its working
+set: of 67 operator runtimes (Oct 15 - Dec 15, 2026) the peak session size
+was median 209k and p90 403k tokens, so 40 compacts about one in ten.  nil
+omits the key.  Applies to runtimes launched afterwards."
+  :type '(choice (const :tag "ECA default" nil) integer) :group 'fleet)
+
+(defcustom fleet-supervisor-cache-retention "long"
+  "ECA `providers.anthropic.cacheRetention' for supervisors.
+\"long\" is Anthropic's 1-hour prompt cache (writes cost more, a re-read
+after 5-60 minutes stays warm); \"short\" is the 5-minute default.  It
+only takes effect on the direct Anthropic API.  Supervisors are woken at
+irregular gaps of minutes, which is where the 1-hour cache pays; operators
+work in tight turns and keep ECA's default.  nil omits the key.  Applies
+to runtimes launched afterwards."
+  :type '(choice (const :tag "ECA default" nil) string) :group 'fleet)
+
 (defun fleet-core--role-config-overlay (role)
   "ECA_CONFIG overlay for ROLE, deep-merged over the user's ordinary config.
-Carries the Fleet MCP entry (so ordinary sessions never see the bridge) and
-the role's disabled native tools; see `fleet-core-role-disabled-tools'."
-  (fleet-store-json
-   (list :mcpServers (list :fleet (list :command fleet-python-executable
-                                        :args (vector (fleet-paths-bridge-executable) "mcp")))
-         :disabledTools (fleet-core-role-disabled-tools role))))
+Carries the Fleet MCP entry (so ordinary sessions never see the bridge),
+the role's disabled native tools (see `fleet-core-role-disabled-tools'),
+and the context settings: `autoCompactPercentage' and, for supervisors
+(roles commander and lieutenant), `providers.anthropic.cacheRetention'.
+ECA deep-merges this env layer UNDER the global and project config files
+(docs/eca-compatibility.md), so a key the owner sets there wins and the
+owner's other `providers' entries are kept."
+  (let* ((supervisor (member role '("commander" "lieutenant")))
+         (compact (if supervisor fleet-supervisor-auto-compact-percentage fleet-operator-auto-compact-percentage))
+         (retention (and supervisor fleet-supervisor-cache-retention)))
+    (fleet-store-json
+     (append
+      (list :mcpServers (list :fleet (list :command fleet-python-executable
+                                           :args (vector (fleet-paths-bridge-executable) "mcp")))
+            :disabledTools (fleet-core-role-disabled-tools role))
+      (and compact (list :autoCompactPercentage compact))
+      (and retention (list :providers (list :anthropic (list :cacheRetention retention))))))))
 
 (cl-defun fleet-core-launch-runtime (store rt &key roots cwd callback)
   "Launch runtime row RT as a systemd user service running native ECA.

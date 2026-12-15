@@ -66,6 +66,15 @@
       (fleet-dashboard-render)
       ;; the commander's effective model (provider prefix dropped) sits next to its status
       (should (string-match-p "commander live/idle \\[model\\]" (fleet-dash-test-row-line (cons fid 'commander))))
+      ;; a wake held by the cap names the blocker and the next allowed time
+      (let ((until (+ (float-time) 1800)))
+        (puthash fid until fleet-supervisor--wake-capped)
+        (fleet-dashboard-render)
+        (should (string-match-p (regexp-quote (format-time-string "wakes 0 (wake-rate-capped until %H:%M) · " until))
+                                (fleet-dash-test-row-line (cons fid 'commander))))
+        (remhash fid fleet-supervisor--wake-capped)
+        (fleet-dashboard-render)
+        (should-not (string-match-p "wake-rate-capped" (fleet-dash-test-row-line (cons fid 'commander)))))
       (fleet-core-set-supervision store fid nil) (fleet-dashboard-render)
       (should (string-match-p "supervision paused" (fleet-dash-test-row-line (cons fid 'commander)))))))
 
