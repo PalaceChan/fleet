@@ -1654,8 +1654,9 @@ Canonical `prompts/commander.md` must instruct:
 9. Never reinterpret a study report as permission to implement it.
 10. Respect parking and runtime safety refusals. Do not repeatedly retry a refusal or manufacture done/idle
     state.
-11. Suggest an explicit context handoff at a natural milestone, recording decisions, next steps, and artifact
-    pointers in `commander/context.md`.
+11. Keep `commander/context.md` (decisions, next steps, artifact pointers) current with a small edit on every
+    turn that changes fleet state; ECA compacts the chat automatically and `context.md` is what survives
+    (note 26). Replacement is for refreshing doctrine or Fleet, not for context size.
 
 User-facing noise policy: outcomes, findings, decisions, real blockers. No routine retries, no "still working"
 messages, no periodic whole-fleet summaries absent a user request.
@@ -1669,8 +1670,10 @@ Common operator instructions:
 - Work only in assigned scope/workspace. Do not create a replacement task branch because it has a nicer name.
 - Use structured Fleet status/artifact/wait tools; never edit metadata/DB or send messages to siblings.
 - Publish sparse semantic phase transitions. A tool running is not itself a new status phase.
-- Keep `progress.md` current at meaningful milestones, before bounded long waits, and before ending with
-  incomplete work. Include concrete artifacts/commands/remaining work rather than a stream of thoughts.
+- Keep `progress.md` current on every turn that changes the task's state (status, wait, job, artifact),
+  before bounded long waits, and before ending with incomplete work. Include concrete
+  artifacts/commands/remaining work rather than a stream of thoughts; it is what survives a compaction
+  (note 26).
 - Encountering the same obstacle twice means stop and ask for help with evidence; do not perform endless
   retries.
 - `paused` is a named self-clearing external wait with deadline; `blocked` requires intervention;
@@ -1779,9 +1782,11 @@ conversation history is a convenience, not the recovery contract.
 
 ### Commander context exhausted
 
-Write/verify a short `commander/context.md` handoff with decisions, next steps, and artifact pointers. Run
-`M-x fleet-commander-replace` (also offered as a doctor recovery action); do not create a second live
-commander by renaming a buffer. No invisible automatic compaction protocol is required.
+ECA compacts a long chat automatically; after an observed compaction Fleet resends the role doctrine and
+the current `commander/context.md` (note 26), so a long context needs no replacement. A commander that is
+nonetheless confused, or that needs new doctrine or Fleet code: write/verify a short `commander/context.md`
+handoff with decisions, next steps, and artifact pointers, then run `M-x fleet-commander-replace` (also
+offered as a doctor recovery action); do not create a second live commander by renaming a buffer.
 
 ### Mistyped name / finished fleet
 
@@ -2396,3 +2401,34 @@ Each was driven by evidence from the installed pair (see `docs/eca-compatibility
     dropped if any no longer matches. `fleet-wait-probes-enabled` is the owner's kill switch
     (`probes-disabled`). Deliberately not done: no probe for supervisors, no on-horizon "report upstream"
     option, no wake cap or overlay (separate changes), and no code check that a probe is read-only.
+26. **Context persistence is Fleet's job, not discipline (wake-cost study §6.3/§6.4, 2026-12-15).** ECA
+    auto-compacts every chat once usage crosses `autoCompactPercentage`; 13 commander drops of more than
+    50 % were already in the store, each followed by normal work. Fleet's role doctrine arrives as the
+    boot chat message, not the system prompt, so after a compaction it survives only as the summary's
+    paraphrase, and a handoff the model skipped is simply gone. Two checks in `fleet-supervisor.el` run on
+    every `turn-idle-observed`, both writing only `system` messages from sender `fleet`, told apart by
+    their idempotency key (`fleet-supervisor-context-message-p`; the origin set is fixed by the schema):
+    - **Stale handoff.** When a non-barren turn made at least one successful mutating Fleet call
+      (`fleet-supervisor-context-mutations`, read from the RPC layer's `tool-call` events of that
+      runtime since the turn's `:submitted-at`; reads and `fleet_events_ack` do not count) and the
+      handoff file — `commander/context.md` in the fleet's artifact root for commanders and lieutenants,
+      the task's `progress.md` for operators — is missing or older than the turn's start, Fleet appends a
+      non-actionable `context-stale` event and queues one nudge naming the operations and the file
+      (key `context-nudge:<message-id>`). The turn on a nudge is never checked, so there is no loop. Owner
+      switch: `fleet-context-nudge-enabled` (default t).
+    - **Compaction.** When `session-tokens` falls by more than half
+      (`fleet-supervisor-compaction-drop`) between this turn's usage and the latest earlier
+      `turn-finished` of the same runtime that reported one, Fleet appends a non-actionable
+      `context-compacted` event and queues one re-orientation (key `context-reorient:<message-id>`):
+      `fleet-core-reorientation-payload`, i.e. the commander boot payload without the snapshot or
+      recovery summary (doctrine, fleet facts, models, `about.md`, `context.md`), or the operator boot
+      payload (doctrine, current brief revision, `progress.md`). A turn on a re-orientation is not
+      checked for a drop, so a re-orientation that itself triggers compaction cannot loop.
+    Both are queued with `no-dispatch` and go out from the turn-end handler's zero-timer lane dispatch,
+    behind human, boot and commander messages; an operator's carries the brief revision, so a retask
+    cancels it before dispatch, and a parked fleet holds it. `system` needed no delivery change to reach a
+    supervisor: the lane accepts any queued origin for the current commander runtime. Replacement
+    (`fleet-commander-replace`, `fleet_lieutenant_replace`) stays for refreshing doctrine or Fleet code; the
+    prompts no longer offer it as the answer to context size. Not done: no own detection of ECA's
+    compaction marker (the usage drop is the evidence Fleet already records), and no change to the size
+    warning of `context.md` at boot.

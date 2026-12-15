@@ -208,5 +208,23 @@ revision and `progress.md'."
             (should (string-match-p (regexp-quote "Goal: verify the widget.") text))
             (should (string-match-p "PROGRESS-MARKER" text))))))))
 
+(ert-deftest fleet-supervisor-context-doctrine-keeps-handoff-current-not-replace-for-size ()
+  "Every role is told to keep its handoff current each state-changing turn and
+that it is what survives ECA's compaction; replacement is no longer offered
+as the answer to context size."
+  (let ((case-fold-search t))
+    (dolist (spec '(("commander" . "context\\.md") ("lieutenant" . "context\\.md") ("operator" . "progress\\.md")))
+      (let ((text (replace-regexp-in-string "\n *" " " (fleet-core--prompt (car spec)))))
+        (should (string-match-p "ECA compacts this chat automatically" text))
+        (should (string-match-p (concat "`?" (cdr spec) "`? is what survives") text))
+        (should-not (string-match-p "context is getting long" text))
+        (should-not (string-match-p "ready to be replaced" text))))
+    (let ((text (replace-regexp-in-string "\n *" " " (fleet-core--prompt "commander"))))
+      (should (string-match-p "reminds you once" text))
+      (should (string-match-p "do not need to ask for a replacement because your context is long" text))
+      ;; replace stays, for doctrine or Fleet refresh
+      (should (string-match-p "fleet-commander-replace" text))
+      (should (string-match-p "fleet_lieutenant_replace" text)))))
+
 (provide 'fleet-context-tests)
 ;;; fleet-context-tests.el ends here

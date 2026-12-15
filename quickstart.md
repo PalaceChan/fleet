@@ -288,8 +288,12 @@ reconciliation or a retask was interrupted. Review [recovery](docs/recovery.md) 
 
 ## Commander context exhausted
 
-Ask it to write `commander/context.md`, then `M-x fleet-commander-replace`. Never create a second live
-commander by renaming a buffer.
+Usually nothing to do: ECA compacts a long chat by itself, and after an observed compaction Fleet resends
+the role doctrine and the current `commander/context.md` (operators: the brief and `progress.md`). After a
+turn that changed fleet state without touching that file, Fleet reminds the runtime once; set
+`fleet-context-nudge-enabled` to nil to turn the reminder off. To refresh a commander's doctrine or pick up
+new Fleet code, ask it to write `commander/context.md`, then `M-x fleet-commander-replace`. Never create a
+second live commander by renaming a buffer.
 
 That note is loaded whole at every boot, so it is meant to be an index of the current working set, rewritten
 rather than appended: detail goes to `commander/context/`, superseded history to timestamped files under

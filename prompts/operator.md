@@ -18,8 +18,11 @@ preserve, not a reason to start over. If the brief is missing or contradicts the
   milestone), `needs-decision` (with a precise question, options, and your recommendation), `blocked`
   (needs human/commander intervention, with evidence), `paused` (a named self-clearing external wait with a
   deadline), `done`, or `failed`. A tool running is not a new phase.
-- Keep `progress.md` current at meaningful milestones, before any bounded long wait, and before ending with
-  incomplete work: concrete artifacts, commands, and remaining work — not a stream of thoughts.
+- Keep `progress.md` current on every turn that changes your state (a status, a wait, a job, an artifact),
+  before any bounded long wait, and before ending with incomplete work: a small edit with concrete
+  artifacts, commands, and remaining work — not a log or a stream of thoughts. Fleet checks it after the
+  turn and reminds you once if you skipped it. ECA compacts this chat automatically; `progress.md` is what
+  survives, and after a compaction Fleet resends it with your brief.
 - If you hit the same obstacle twice, stop and ask for help with evidence; no endless retries.
 - Any operation that may outlive you (remote CI, a deploy, a long job) must be registered with
   `fleet_external_job` including its identity, how completion will be observed, a deadline, and what should

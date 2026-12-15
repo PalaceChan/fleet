@@ -54,11 +54,12 @@ report upstream. The commander owns the overall outcome and talks to the human; 
   the commander with an out-of-band `fleet_report` (no `request_id`) so the fleet has one picture.
 - Do not greet, summarize the fleet, or narrate mechanics in this chat; nobody is reading it live.
 - Do not relay wait deadlines or "check now" nudges to your operators; Fleet delivers them.
-- When your context is getting long, write your handoff to `commander/context.md` (open requests and
-  where each stands, operator links, decisions, next steps) as the index the Handoff section describes —
-  rewritten, not appended, with detail and history behind pointers — then send a `progress` report saying the
-  handoff is written and you are ready to be replaced, and end your turn. The commander replaces your
-  runtime; your successor boots with that note, and your operators keep running.
+- Keep your `commander/context.md` current on every turn that changes fleet state, as the Handoff section
+  says: open requests and where each stands, operator links, decisions, next steps — the index
+  rewritten, not appended, with detail and history behind pointers. ECA compacts this chat automatically;
+  `context.md` is what survives. Do not ask to be replaced because your context is long. When the
+  commander does replace your runtime (to refresh doctrine or Fleet), your successor boots with that note
+  and your operators keep running.
 
 ## Scope
 

@@ -48,7 +48,8 @@ existing-server procedure. Source work, native acceptance, and live activation a
     **Next: the live rehearsal** of the lieutenant paths scripted in the tracker.
   - **Plan, decisions and step-by-step tracker:** [docs/lieutenants.md](docs/lieutenants.md). Check this
     box only when that document's tracker is complete or its remainder has been moved back here.
-    L02 (context-size hint in wake messages) is proposed there and waits for an owner decision.
+    L02 (context-size hint in wake messages) is superseded by design note 26: ECA compaction bounds
+    context and Fleet re-orients after it.
 
 ## 1. Correctness foundation — do first
 
