@@ -87,6 +87,99 @@ passed through untouched (`--pipe'); `--quiet' keeps systemd chatter off it."
           (list "--")
           command))
 
+;;;; Condition-wait probes
+;;
+;; A probe is an operator-declared read-only command Fleet runs on the
+;; supervisor tick (`fleet-core-run-due-probes').  It runs as its own
+;; transient unit through the same systemd-run wrapper as a runtime, so a
+;; stuck probe's whole cgroup is bounded and killed.  Inside the unit it is
+;; wrapped twice: `env -i' gives it only `fleet-runtime-probe-variables'
+;; (no provider keys, no Fleet credential, nothing from the user manager's
+;; environment), and coreutils `timeout' turns an overrun into exit 124/137.
+;; The coreutils timeout is load-bearing: `systemd-run --wait' answers a
+;; RuntimeMaxSec kill with exit 1, which a probe means as "not yet";
+;; RuntimeMaxSec stays as a backstop a little later.
+
+(defconst fleet-runtime-probe-variables '("PATH" "HOME" "LANG" "USER")
+  "Environment variable names a probe sees, copied from this Emacs when set.")
+
+(defconst fleet-runtime-probe-memory-max "256M" "MemoryMax of a probe unit.")
+
+(defconst fleet-runtime-probe-kill-grace-sec 5
+  "Seconds between the probe's TERM and KILL from coreutils `timeout'.")
+
+(defconst fleet-runtime-probe-backstop-sec 15
+  "Seconds after the probe's own timeout at which systemd and then Emacs give up.")
+
+(defconst fleet-runtime-probe-output-cap 4096
+  "Bytes of a probe's merged stdout/stderr that are kept; the rest is discarded.")
+
+(defun fleet-runtime-probe-unit-name (task-id)
+  "A fresh transient unit name for a probe of TASK-ID."
+  (format "fleet-probe-%s-%s.service" task-id (substring (fleet-paths-uuid) 0 8)))
+
+(cl-defun fleet-runtime-probe-argv (unit argv &key cwd timeout-sec)
+  "systemd-run argument vector running probe ARGV as UNIT in CWD.
+TIMEOUT-SEC bounds the probe (coreutils `timeout', exit 124/137 on overrun)."
+  (append (list fleet-runtime-systemd-run
+                "--user" "--quiet" "--pipe" "--wait" "--collect"
+                "--service-type=exec"
+                (concat "--unit=" unit)
+                "-p" "KillMode=control-group"
+                "-p" (format "RuntimeMaxSec=%d" (+ timeout-sec fleet-runtime-probe-backstop-sec))
+                "-p" (concat "MemoryMax=" fleet-runtime-probe-memory-max)
+                "-p" "Restart=no")
+          (when cwd (list (concat "--working-directory=" cwd)))
+          (list "--" (or (executable-find "env") "env") "-i")
+          (cl-loop for n in fleet-runtime-probe-variables
+                   for v = (getenv n) when v collect (concat n "=" v))
+          (list (or (executable-find "timeout") "timeout")
+                "-k" (number-to-string fleet-runtime-probe-kill-grace-sec)
+                (number-to-string timeout-sec))
+          argv))
+
+(cl-defun fleet-runtime-run-probe (&key task-id argv cwd timeout-sec callback)
+  "Run probe ARGV for TASK-ID asynchronously; never blocks Emacs.
+CALLBACK gets (:exit N :output S :truncated BOOL :timed-out BOOL :error S).
+EXIT is the probe's own status; 124/137 or an Emacs-side backstop kill set
+:timed-out; a process that could not be spawned has :exit -1 and :error.
+Output is stdout and stderr merged, capped at
+`fleet-runtime-probe-output-cap' bytes."
+  (let* ((unit (fleet-runtime-probe-unit-name task-id))
+         (command (fleet-runtime-probe-argv unit argv :cwd cwd :timeout-sec timeout-sec))
+         (buf (generate-new-buffer " *fleet-probe*" t))
+         (size 0) (truncated nil) (killed nil) (done nil) (timer nil))
+    (condition-case e
+        (let ((proc (make-process
+                     :name "fleet-probe" :command command :buffer buf :noquery t :connection-type 'pipe
+                     :filter (lambda (_p out)
+                               (when (buffer-live-p buf)
+                                 (let ((room (- fleet-runtime-probe-output-cap size)))
+                                   (cond ((<= room 0) (setq truncated t))
+                                         (t (let ((piece out))
+                                              (when (> (string-bytes piece) room)
+                                                (setq truncated t piece (substring piece 0 (min (length piece) room)))
+                                                (while (> (string-bytes piece) room) (setq piece (substring piece 0 -1))))
+                                              (setq size (+ size (string-bytes piece)))
+                                              (with-current-buffer buf (goto-char (point-max)) (insert piece))))))))
+                     :sentinel (lambda (p _event)
+                                 (unless (or done (process-live-p p))
+                                   (setq done t)
+                                   (when timer (cancel-timer timer))
+                                   (let ((code (process-exit-status p))
+                                         (output (if (buffer-live-p buf) (with-current-buffer buf (buffer-string)) "")))
+                                     (when (buffer-live-p buf) (kill-buffer buf))
+                                     (funcall callback (list :exit code :output output :truncated truncated
+                                                             :timed-out (or killed (memq code '(124 137)))))))))))
+          (ignore-errors (process-send-eof proc))
+          (setq timer (run-with-timer (+ timeout-sec fleet-runtime-probe-backstop-sec 5) nil
+                                      (lambda () (when (process-live-p proc) (setq killed t) (delete-process proc)))))
+          proc)
+      (error
+       (when (buffer-live-p buf) (kill-buffer buf))
+       (funcall callback (list :exit -1 :output "" :error (error-message-string e)))
+       nil))))
+
 ;;;; Process helper
 
 (defun fleet-runtime--run (argv callback)

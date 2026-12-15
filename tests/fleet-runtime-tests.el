@@ -128,6 +128,89 @@ else printf 'LoadState=not-found\\nActiveState=inactive\\nSubState=dead\\nMainPI
         (should (equal "stopping\n" (fleet-paths-read-file state-file)))
         (should (>= (string-to-number (fleet-paths-read-file (concat state-file ".count"))) 3))))))
 
+;;;; Condition-wait probes
+
+(ert-deftest fleet-runtime-probe-argv-bounds-strips-env-and-times-out ()
+  "A probe runs as its own transient unit with RuntimeMaxSec and MemoryMax, in
+the given directory, under `env -i' with only PATH/HOME/LANG/USER, and inside
+coreutils `timeout' (systemd-run --wait reports a RuntimeMaxSec kill as exit
+1, which a probe means as \"not yet\")."
+  (let* ((process-environment (append '("ANTHROPIC_API_KEY=sk-secret" "FLEET_CREDENTIAL_FILE=/x" "FLEET_SOCKET=/y")
+                                      process-environment))
+         (argv (fleet-runtime-probe-argv "fleet-probe-t-1.service" '("sh" "-c" "exit 1") :cwd "/w" :timeout-sec 20))
+         (inner (cdr (member "--" argv))))
+    (should (equal (car argv) fleet-runtime-systemd-run))
+    (dolist (a '("--user" "--pipe" "--wait" "--collect" "--quiet" "--unit=fleet-probe-t-1.service"
+                 "KillMode=control-group" "MemoryMax=256M" "RuntimeMaxSec=35" "--working-directory=/w"))
+      (should (member a argv)))
+    (should-not (cl-some (lambda (a) (string-prefix-p "--setenv" a)) argv))
+    (should (string-suffix-p "env" (car inner)))
+    (should (equal "-i" (cadr inner)))
+    (should-not (cl-some (lambda (a) (string-match-p "API_KEY\\|FLEET_" a)) argv))
+    (should (member (concat "PATH=" (getenv "PATH")) inner))
+    (should (equal '("-k" "5" "20" "sh" "-c" "exit 1") (last inner 6)))
+    (should (string-suffix-p "timeout" (nth (- (length inner) 7) inner)))))
+
+(defun fleet-runtime-test-fake-systemd-run (dir)
+  "A fake systemd-run in DIR that honours --working-directory and execs what follows --."
+  (let ((f (expand-file-name "systemd-run" dir)))
+    (fleet-test-write f (concat "#!/bin/sh\n"
+                                "while [ $# -gt 0 ]; do case \"$1\" in --working-directory=*) cd \"${1#--working-directory=}\" || exit 200;; --) shift; break;; esac; shift; done\n"
+                                "exec \"$@\"\n"))
+    (set-file-modes f #o700)
+    f))
+
+(ert-deftest fleet-runtime-probe-runs-real-subprocesses-asynchronously ()
+  "One real short subprocess per outcome, through a fake systemd-run in a
+disposable root: `true' is exit 0, `false' exit 1, an overrun is a timeout.
+`fleet-runtime-run-probe' returns before any of them finishes (it never
+blocks Emacs), keeps at most 4 KB of output, runs in the given directory and
+hands the probe no provider key or Fleet credential."
+  (fleet-test-with-roots
+    (let* ((fleet-runtime-systemd-run (fleet-runtime-test-fake-systemd-run fleet-test--roots))
+           (process-environment (append '("ANTHROPIC_API_KEY=sk-secret" "FLEET_CREDENTIAL_FILE=/x") process-environment))
+           (cwd (file-name-as-directory (make-temp-file "fleet-probe-cwd-" t)))
+           (results (make-hash-table :test 'equal)))
+      (unwind-protect
+          (cl-flet ((start (name argv &optional timeout)
+                      (let ((t0 (float-time)))
+                        (prog1 (fleet-runtime-run-probe :task-id name :argv argv :cwd cwd :timeout-sec (or timeout 10)
+                                                        :callback (lambda (r) (puthash name r results)))
+                          ;; returned at once, with nothing answered yet
+                          (should (< (- (float-time) t0) 0.5))
+                          (should-not (gethash name results))))))
+            (start "true" '("true"))
+            (start "false" '("false"))
+            (start "slow" '("sleep" "30") 1)
+            (start "big" '("sh" "-c" "head -c 10000 /dev/zero | tr '\\0' x; echo; echo tail"))
+            (start "env" '("sh" "-c" "env; pwd"))
+            (start "missing" '("/nonexistent/probe"))
+            (should (fleet-test-wait-for (lambda () (= 6 (hash-table-count results))) 20))
+            (should (eql 0 (plist-get (gethash "true" results) :exit)))
+            (should-not (plist-get (gethash "true" results) :timed-out))
+            (should (eql 1 (plist-get (gethash "false" results) :exit)))
+            (should-not (plist-get (gethash "false" results) :timed-out))
+            (should (plist-get (gethash "slow" results) :timed-out))
+            (should (eql 124 (plist-get (gethash "slow" results) :exit)))
+            (let ((big (gethash "big" results)))
+              (should (eql 0 (plist-get big :exit)))
+              (should (= 4096 (string-bytes (plist-get big :output))))
+              (should (plist-get big :truncated))
+              (should-not (string-match-p "tail" (plist-get big :output))))
+            (let ((out (plist-get (gethash "env" results) :output)))
+              (should (string-match-p "^PATH=" out))
+              (should-not (string-match-p "ANTHROPIC_API_KEY\\|FLEET_" out))
+              (should (string-match-p (regexp-quote (directory-file-name cwd)) out)))
+            (should (eql 127 (plist-get (gethash "missing" results) :exit))))
+        (ignore-errors (delete-directory cwd t))))))
+
+(ert-deftest fleet-runtime-probe-spawn-failure-is-reported-not-signalled ()
+  "A wrapper that cannot be spawned answers the callback with exit -1."
+  (let ((fleet-runtime-systemd-run "/nonexistent/systemd-run") result)
+    (should-not (fleet-runtime-run-probe :task-id "t" :argv '("true") :timeout-sec 5 :callback (lambda (r) (setq result r))))
+    (should (eql -1 (plist-get result :exit)))
+    (should (plist-get result :error))))
+
 ;;;; Native (opt-in): real user systemd, detached child, exact-unit stop.
 
 (ert-deftest fleet-runtime-native-detached-child-stopped-with-unit ()

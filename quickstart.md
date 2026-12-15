@@ -28,12 +28,19 @@ systemd-owned process; **Emacs** owns state, scheduling and the dashboard.
      ;; (fleet-eca-command '("/home/you/.emacs.d/eca/eca" "server"))
      ;; (fleet-commander-model "openai/gpt-5") (fleet-operator-model "openai/gpt-5")
      ;; (fleet-commander-variant "high") (fleet-operator-variant "medium")
-     ;; your call, not a product default: report a wait that lasts, as a backstop against a task
-     ;; parked on a completion that never arrives. One actionable event per 10-minute window per
-     ;; live wait, and the supervising lieutenant/commander spends a model turn on each. Off by default:
-     ;; (fleet-wait-watchdog-sec 600)
+     ;; condition waits (an operator's `fleet_wait' probe, run by Fleet at no token cost) are on;
+     ;; nil refuses them. Their horizon is at most 3 days; plain waits stay capped at 1 hour:
+     ;; (fleet-wait-probes-enabled nil) (fleet-wait-probe-horizon-max-sec (* 24 3600))
      )
    ```
+
+   **Retired: `fleet-wait-watchdog-sec`.** The wait watchdog and its `runtime-waiting-long` events are gone
+   (December 2026): a wait's deadline, a fired probe or a probe's horizon now wakes the waiting operator, not
+   its supervisor. Delete the setting from your configuration. Left in place it does nothing and breaks
+   nothing: a `use-package` `:custom` entry only records a theme value for an unknown variable (checked on
+   Emacs 31: no error, the variable stays unbound), and a `setq` or saved `custom-set-variables` entry just
+   sets an unused variable. Old `runtime-waiting-long` events in your database still read and show in
+   telemetry.
 
    **Models.** Without any of the above, operators run on the `default` of your owner model policy
    (`~/.config/fleet/config.json`, `models.default`), commanders on `models.commander` and lieutenants on

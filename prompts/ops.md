@@ -12,5 +12,6 @@ only once this task's runtime is gone), so never `fleet_wait` on a child session
 on a coordinator "yield", or on any announcement arriving where Fleet cannot see it. Collect such a result
 in the same turn through the tools that started it, mark the job terminal, and continue; if nothing can
 collect it, report `blocked` with the child/session identity instead of parking until a deadline.
-Record rollback/stop steps in `progress.md`. Report `done` only with the resulting identifiers registered
-as artifacts.
+For a watch ("report when X happens"), declare one condition wait with a probe and a horizon instead of
+chained time legs. Record rollback/stop steps in `progress.md`. Report `done` only with the resulting
+identifiers registered as artifacts.

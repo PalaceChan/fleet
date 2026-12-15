@@ -88,12 +88,29 @@ ERROR-TEXT it is barren but not empty (see `fleet-eca--turn-barren-p' and
   (run-with-timer 0 nil callback (list :query-ok t :unit unit :load-state "loaded" :active-state "active" :control-group (concat "/fake/" unit)
                                        :invocation-id "fake-inv" :cgroup-populated t :boot-id (fleet-paths-boot-id))))
 
+(defvar fleet-test-fake-probe-results nil
+  "Results the fake probe runner answers with, in order.
+Each is a plist for the runner's callback, or `hang' to never answer.  An
+exhausted list answers `hang'.")
+(defvar fleet-test-fake-probe-calls nil "Fake probe runs, newest first: (:task-id :argv :cwd :timeout-sec :callback).")
+
+(cl-defun fleet-test-fake-probe-runner (&rest args &key callback &allow-other-keys)
+  "Double for `fleet-runtime-run-probe': records ARGS, answers CALLBACK at once."
+  (push args fleet-test-fake-probe-calls)
+  (let ((r (pop fleet-test-fake-probe-results)))
+    (unless (or (null r) (eq r 'hang)) (funcall callback r))))
+
 (defmacro fleet-test-with-fakes (&rest body)
   "Run BODY with fake ECA/systemd seams, a live fake owner, and a fresh store bound to `store'."
   (declare (indent 0) (debug t))
   `(fleet-test-with-roots
      (let* ((fleet-test-fake-submissions nil)
             (fleet-test-fake-turn 'finish) (fleet-test-fake-stop-verdict 'stopped)
+            (fleet-test-fake-probe-results nil) (fleet-test-fake-probe-calls nil)
+            (fleet-core-probe-runner #'fleet-test-fake-probe-runner)
+            (fleet-core--probes-in-flight (make-hash-table :test 'equal))
+            (fleet-core-operator-message-sink nil)
+            (fleet-wait-probes-enabled t)
             (fleet-core-owner (list :epoch "test-epoch" :live-p (lambda () t)))
             (fleet-core-event-sink nil)
             (fleet-eca--conns (make-hash-table :test 'equal))

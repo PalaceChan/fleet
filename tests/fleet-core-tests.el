@@ -791,121 +791,316 @@ commander still has to deliver the answer."
         (should (= 2 (funcall receipts)))
         (should (= 3 (fleet-store-scalar store "SELECT COUNT(*) FROM events WHERE kind = 'decision-resolved' AND fleet_id = ?" lid)))))))
 
-(ert-deftest fleet-core-paused-wait-expires-once ()
+(defun fleet-core-test-system-messages (store rt)
+  "`system' messages queued for runtime RT, oldest first."
+  (fleet-store-query store "SELECT * FROM messages WHERE target_runtime_id = ? AND origin = 'system' ORDER BY created_at" rt))
+
+(defun fleet-core-test-wait-events (store tid kind)
+  "Events of KIND for task TID, oldest first, payload decoded into :p."
+  (mapcar (lambda (e) (append e (list :p (fleet-store-unjson (plist-get e :payload)))))
+          (fleet-store-query store "SELECT * FROM events WHERE task_id = ? AND kind = ? ORDER BY seq" tid kind)))
+
+(defun fleet-core-test-receipts (store fid kind)
+  "Pending receipts of FID for events of KIND."
+  (fleet-store-scalar store "SELECT COUNT(*) FROM event_receipts r JOIN events e ON e.id = r.event_id WHERE e.kind = ? AND r.fleet_id = ? AND r.state = 'pending'" kind fid))
+
+(ert-deftest fleet-core-wait-deadline-wakes-the-operator-not-the-supervisor ()
+  "Report §3.2 item 2 (openclaw Dec 13-14: 56 deadline wakes of the lieutenant,
+each relayed by hand to the operator).  An expired plain wait clears its
+deadline, appends a non-actionable `wait-deadline-expired' naming the
+message, and queues one `system' message for the task's current operator,
+pinned to its brief revision.  No receipt: the supervisor is not woken."
   (fleet-test-with-fakes
     (let* ((fid (fleet-core-test-fleet store))
-           (tid (plist-get (fleet-core-test-study store fid) :id)))
+           (tid (plist-get (fleet-core-test-study store fid) :id))
+           (sunk nil))
       (fleet-core-test-start store tid)
-      (let ((rt (fleet-core-test-runtime store tid)))
-        (fleet-test-should-fail 'invalid-status (fleet-core-task-status store :runtime-id rt :phase "paused"))
-        (fleet-core-task-status store :runtime-id rt :phase "paused" :detail "waiting for CI"
+      (let ((rt (fleet-core-test-runtime store tid))
+            (fleet-core-operator-message-sink (lambda (rid) (push rid sunk))))
+        (fleet-core-task-status store :runtime-id rt :phase "paused" :detail "waiting: CI"
                                 :wait (list :reason "CI run 42" :deadline "2000-01-01T00:00:00.000Z"))
         (should (= 1 (fleet-core-expire-waits store)))
         (should (= 0 (fleet-core-expire-waits store)))
-        (should (= 1 (fleet-store-scalar store "SELECT COUNT(*) FROM events WHERE kind = 'wait-deadline-expired'")))
-        ;; a healthy long wait in the future (within the maximum) is untouched
+        (let* ((ev (car (fleet-core-test-wait-events store tid "wait-deadline-expired")))
+               (msgs (fleet-core-test-system-messages store rt))
+               (m (car msgs)))
+          (should (eql 0 (plist-get ev :actionable)))
+          (should (equal rt (plist-get ev :runtime-id)))
+          (should (equal rt (plist-get (plist-get ev :p) :delivered-to)))
+          (should (equal (plist-get m :id) (plist-get (plist-get ev :p) :message-id)))
+          (should-not (plist-get (plist-get ev :p) :fallback))
+          (should (= 1 (length msgs)))
+          (should (equal "queued" (plist-get m :state)))
+          (should (equal "fleet" (plist-get m :sender)))
+          (should (equal tid (plist-get m :task-id)))
+          (should (eql 1 (plist-get m :brief-revision)))
+          (should (string-match-p "your wait \"CI run 42\" reached its deadline" (plist-get m :text)))
+          (should (string-match-p "Do the check now" (plist-get m :text))))
+        (should (= 0 (fleet-core-test-receipts store fid "wait-deadline-expired")))
+        (should (equal (list rt) sunk))
+        (let ((task (fleet-store-get store "tasks" tid)))
+          (should (null (plist-get task :wait-deadline)))
+          (should (equal "wait expired: CI run 42" (plist-get task :detail))))
+        ;; a healthy wait in the future (within the maximum) is untouched
         (fleet-core-task-status store :runtime-id rt :phase "paused" :wait (list :reason "later" :deadline (fleet-core-test-iso (* 50 60))))
-        (should (= 0 (fleet-core-expire-waits store)))))))
+        (should (= 0 (fleet-core-expire-waits store)))
+        (should (= 1 (length (fleet-core-test-system-messages store rt))))))))
 
-(ert-deftest fleet-core-wait-watchdog-reports-long-waits-once-per-threshold ()
-  "openclaw 2026-09-19 (`jev-unblock-policy'): an operator declared a 13-minute
-wait on an external job it had registered itself and nobody would ever
-complete; `task-paused' is not actionable, so the lieutenant learned of it
-only from the human, and Fleet only at the deadline.  The watchdog reports a
-wait at every whole multiple of `fleet-wait-watchdog-sec', once per multiple,
-to the owning fleet, and never after the wait was superseded or expired."
-  (fleet-test-with-fakes
-    (let* ((fleet-wait-watchdog-sec 300)
-           (fid (fleet-core-test-fleet store))
-           (tid (plist-get (fleet-core-test-study store fid) :id)))
-      (fleet-core-test-start store tid)
-      (let* ((rt (fleet-core-test-runtime store tid))
-             (jid (plist-get (fleet-core-external-job store :runtime-id rt :system "openclaw" :job-ref "run/a15" :state "running") :job-id))
-             (deadline (fleet-core-test-iso (* 14 60)))
-             (events (lambda () (fleet-store-query store "SELECT * FROM events WHERE kind = 'runtime-waiting-long' AND task_id = ? ORDER BY seq" tid)))
-             (receipts (lambda () (fleet-store-scalar store "SELECT COUNT(*) FROM event_receipts r JOIN events e ON e.id = r.event_id WHERE e.kind = 'runtime-waiting-long' AND r.fleet_id = ? AND r.state = 'pending'" fid))))
-        (fleet-core-task-status store :runtime-id rt :phase "paused" :detail "waiting: preflight completion event"
-                                :wait (list :reason "preflight completion event" :deadline deadline :job-id jid))
-        (let ((t0 (plist-get (fleet-store-query1 store "SELECT created_at FROM events WHERE kind = 'task-paused' AND task_id = ? ORDER BY seq DESC LIMIT 1" tid) :created-at)))
-          ;; below the threshold: silence
-          (should (= 0 (fleet-core-watch-waits store)))
-          (should (= 0 (fleet-core-watch-waits store (fleet-core-test-iso-after t0 299))))
-          (should (= 0 (length (funcall events))))
-          ;; at the threshold: one actionable event to the owning fleet with the wait's facts
-          (should (= 1 (fleet-core-watch-waits store (fleet-core-test-iso-after t0 300))))
-          (let* ((ev (car (funcall events))) (p (fleet-store-unjson (plist-get ev :payload))))
-            (should (equal fid (plist-get ev :fleet-id)))
-            (should (equal rt (plist-get ev :runtime-id)))
-            (should (eql 1 (plist-get ev :actionable)))
-            (should (equal "preflight completion event" (plist-get p :reason)))
-            (should (equal jid (plist-get p :job-id)))
-            (should (equal "running" (plist-get p :job-state)))
-            (should (equal deadline (plist-get p :deadline)))
-            (should (eql 300 (plist-get p :waited-sec)))
-            (should (eql 300 (plist-get p :threshold-sec)))
-            (should (eql 1 (plist-get p :multiple)))
-            (should (string-match-p "waiting 5 min, deadline .* job .* is running: preflight completion event" (plist-get p :detail))))
-          (should (= 1 (funcall receipts)))
-          ;; the next ticks in the same window repeat nothing
-          (should (= 0 (fleet-core-watch-waits store (fleet-core-test-iso-after t0 330))))
-          (should (= 0 (fleet-core-watch-waits store (fleet-core-test-iso-after t0 599))))
-          (should (= 1 (length (funcall events))))
-          ;; the next multiple is reported once more, then silence again
-          (should (= 1 (fleet-core-watch-waits store (fleet-core-test-iso-after t0 600))))
-          (should (eql 2 (plist-get (fleet-store-unjson (plist-get (cadr (funcall events)) :payload)) :multiple)))
-          (should (= 0 (fleet-core-watch-waits store (fleet-core-test-iso-after t0 610))))
-          ;; a slow tick that skips a multiple reports the current one and does not catch up afterwards
-          (should (= 1 (fleet-core-watch-waits store (fleet-core-test-iso-after t0 1230))))
-          (should (eql 4 (plist-get (fleet-store-unjson (plist-get (car (last (funcall events))) :payload)) :multiple)))
-          (should (= 0 (fleet-core-watch-waits store (fleet-core-test-iso-after t0 1260))))
-          (should (= 3 (length (funcall events))))
-          ;; superseded by a fresh wait: the new wait has its own clock
-          (fleet-core-task-status store :runtime-id rt :phase "paused" :detail "waiting: second leg"
-                                  :wait (list :reason "second leg" :deadline (fleet-core-test-iso (* 20 60))))
-          (let ((t1 (plist-get (fleet-store-query1 store "SELECT created_at FROM events WHERE kind = 'task-paused' AND task_id = ? ORDER BY seq DESC LIMIT 1" tid) :created-at)))
-            (should (= 0 (fleet-core-watch-waits store (fleet-core-test-iso-after t1 299))))
-            (should (= 1 (fleet-core-watch-waits store (fleet-core-test-iso-after t1 300))))
-            (should (equal "second leg" (plist-get (fleet-store-unjson (plist-get (car (last (funcall events))) :payload)) :reason)))
-            (should (= 0 (fleet-core-watch-waits store (fleet-core-test-iso-after t1 301)))))
-          ;; superseded by work: nothing, however long ago the wait was declared
-          (fleet-core-task-status store :runtime-id rt :phase "working" :detail "job finished")
-          (should (= 0 (fleet-core-watch-waits store (fleet-core-test-iso-after t0 36000))))
-          (should (= 4 (length (funcall events))))
-          ;; expired: the deadline event is the last word about that wait
-          (fleet-core-task-status store :runtime-id rt :phase "paused" :detail "waiting: past"
-                                  :wait (list :reason "past" :deadline "2000-01-01T00:00:00.000Z"))
-          (should (= 1 (fleet-core-expire-waits store)))
-          (should (= 0 (fleet-core-watch-waits store (fleet-core-test-iso-after t0 36000))))
-          (should (= 4 (length (funcall events))))
-          ;; a parked fleet's suspended task is not watched, and zero disables the watchdog
-          (fleet-core-task-status store :runtime-id rt :phase "paused" :detail "waiting: again"
-                                  :wait (list :reason "again" :deadline (fleet-core-test-iso (* 20 60))))
-          (let ((fleet-wait-watchdog-sec 0))
-            (should (= 0 (fleet-core-watch-waits store (fleet-core-test-iso-after t0 36000)))))
-          (fleet-store-transaction store (fleet-store-update store "tasks" tid (list :lifecycle "suspended")))
-          (should (= 0 (fleet-core-watch-waits store (fleet-core-test-iso-after t0 36000))))
-          (should (= 4 (length (funcall events)))))))))
-
-(ert-deftest fleet-core-wait-watchdog-is-off-by-default ()
-  "The wait watchdog is disabled unless the owner opts in."
+(ert-deftest fleet-core-wait-deadline-falls-back-to-the-supervisor ()
+  "When the operator cannot take the message -- its runtime is not ready, its
+connection is gone, or its fleet is parking/parked so operator messages are
+held -- nothing is queued and the expiry is actionable for the supervisor,
+with the reason in :fallback.  The fact is never lost."
   (fleet-test-with-fakes
     (let* ((fid (fleet-core-test-fleet store))
            (tid (plist-get (fleet-core-test-study store fid) :id)))
       (fleet-core-test-start store tid)
-      (let ((rt (fleet-core-test-runtime store tid)))
-        (fleet-core-task-status
-         store :runtime-id rt :phase "paused" :detail "waiting: CI"
-         :wait (list :reason "CI run" :deadline (fleet-core-test-iso (* 14 60))))
-        (let ((t0 (plist-get (fleet-store-query1 store "SELECT created_at FROM events WHERE kind = 'task-paused' AND task_id = ? ORDER BY seq DESC LIMIT 1" tid) :created-at)))
-          (should (= 0 fleet-wait-watchdog-sec))
-          (should (= 0 (fleet-core-watch-waits store (fleet-core-test-iso-after t0 36000))))
-          (should (= 0 (fleet-store-scalar store "SELECT COUNT(*) FROM events WHERE kind = 'runtime-waiting-long' AND task_id = ?" tid))))))))
+      (let* ((rt (fleet-core-test-runtime store tid))
+             (past "2000-01-01T00:00:00.000Z")
+             (conn (fleet-eca-conn rt)))
+        (cl-flet ((expire-with (setup undo expected)
+                    (fleet-core-task-status store :runtime-id rt :phase "paused" :detail "waiting" :wait (list :reason "r" :deadline past))
+                    (funcall setup)
+                    (let ((before (fleet-core-test-receipts store fid "wait-deadline-expired")))
+                      (should (= 1 (fleet-core-expire-waits store)))
+                      (let ((ev (car (last (fleet-core-test-wait-events store tid "wait-deadline-expired")))))
+                        (should (eql 1 (plist-get ev :actionable)))
+                        (should (string-match-p expected (plist-get (plist-get ev :p) :fallback)))
+                        (should-not (plist-get (plist-get ev :p) :message-id)))
+                      (should (= (1+ before) (fleet-core-test-receipts store fid "wait-deadline-expired"))))
+                    (funcall undo)
+                    (should (= 0 (length (fleet-core-test-system-messages store rt))))))
+          ;; the fleet is parked or parking: operator messages would be held
+          (dolist (life '("parking" "parked"))
+            (expire-with (lambda () (fleet-store-transaction store (fleet-store-update store "fleets" fid (list :lifecycle life))))
+                         (lambda () (fleet-store-transaction store (fleet-store-update store "fleets" fid (list :lifecycle "active"))))
+                         (concat "fleet " life)))
+          ;; no ready runtime
+          (expire-with (lambda () (fleet-store-transaction store (fleet-store-update store "runtimes" rt (list :lifecycle "lost"))))
+                       (lambda () (fleet-store-transaction store (fleet-store-update store "runtimes" rt (list :lifecycle "ready"))))
+                       "operator runtime lost")
+          ;; the row says ready but this Emacs holds no connection to it
+          (expire-with (lambda () (remhash rt fleet-eca--conns))
+                       (lambda () (puthash rt conn fleet-eca--conns))
+                       "connection not ready"))
+        ;; and with everything restored the operator is reached again
+        (fleet-core-task-status store :runtime-id rt :phase "paused" :detail "waiting" :wait (list :reason "r" :deadline past))
+        (should (= 1 (fleet-core-expire-waits store)))
+        (should (= 1 (length (fleet-core-test-system-messages store rt))))))))
+
+(defun fleet-core-test-probe-wait (store rt &rest probe)
+  "Declare a condition wait for RT with PROBE (core keys) and a 2-hour horizon.
+Returns the wait's `task-paused' event id."
+  (fleet-core-task-status store :runtime-id rt :phase "paused" :detail "waiting: settle run"
+                          :wait (list :reason "settle run" :deadline (or (plist-get probe :horizon) (fleet-core-test-iso 7200))
+                                      :probe (cl-loop for (k v) on probe by #'cddr unless (eq k :horizon) append (list k v))))
+  (plist-get (fleet-store-query1 store "SELECT id FROM events WHERE runtime_id = ? AND kind = 'task-paused' ORDER BY seq DESC LIMIT 1" rt) :id))
+
+(defun fleet-core-test-probe-state (store tid)
+  "Probe schedule of task TID parsed from its detail."
+  (fleet-core-probe-state (plist-get (fleet-store-get store "tasks" tid) :detail)))
+
+(ert-deftest fleet-core-probe-not-yet-backs-off-then-fires-to-the-operator ()
+  "Report §4.1.  A condition wait records its probe in the `task-paused'
+payload and its schedule in the detail, first run due at once.  Exit 1 is
+\"not yet\": the interval grows by the backoff up to max_every_sec and the
+probe is not run again before it is due.  Exit 0 fires: the horizon clears,
+a non-actionable `wait-probe-fired' carries the output head and the operator
+gets a `system' message quoting it.  No supervisor receipt at any point."
+  (fleet-test-with-fakes
+    (let* ((fid (fleet-core-test-fleet store))
+           (tid (plist-get (fleet-core-test-study store fid) :id)))
+      (fleet-core-test-start store tid)
+      (let* ((rt (fleet-core-test-runtime store tid))
+             (eid (fleet-core-test-probe-wait store rt :argv ["sh" "-c" "test -f done"] :every-sec 60 :backoff 2.5 :max-every-sec 200 :timeout-sec 20))
+             (payload (fleet-store-unjson (plist-get (fleet-store-query1 store "SELECT payload FROM events WHERE id = ?" eid) :payload)))
+             (t0 (fleet-paths-now)))
+        ;; spec in the payload, schedule in the detail
+        (should (equal ["sh" "-c" "test -f done"] (plist-get (plist-get (plist-get payload :wait) :probe) :argv)))
+        (should (eql 60 (plist-get (plist-get (plist-get payload :wait) :probe) :every-sec)))
+        (let ((st (fleet-core-test-probe-state store tid)))
+          (should (eql 0 (plist-get st :n)))
+          (should (eql 60 (plist-get st :every)))
+          (should (equal "waiting: settle run" (plist-get st :tail))))
+        ;; first run at once; not yet -> 60 * 2.5 = 150
+        (setq fleet-test-fake-probe-results (list '(:exit 1 :output "runs=0\n")))
+        (should (= 1 (fleet-core-run-due-probes store)))
+        (let ((call (car fleet-test-fake-probe-calls)))
+          (should (equal '("sh" "-c" "test -f done") (plist-get call :argv)))
+          (should (eql 20 (plist-get call :timeout-sec)))
+          (should (equal (plist-get (fleet-store-get store "tasks" tid) :workspace-path) (plist-get call :cwd))))
+        (let ((st (fleet-core-test-probe-state store tid)))
+          (should (eql 1 (plist-get st :n)))
+          (should (equal "1" (plist-get st :exit)))
+          (should (eql 150 (plist-get st :every)))
+          (should (eql 0 (plist-get st :errors))))
+        ;; not due yet: nothing runs
+        (should (= 0 (fleet-core-run-due-probes store)))
+        (should (= 0 (fleet-core-run-due-probes store (fleet-core-test-iso-after t0 100))))
+        (should (= 1 (length fleet-test-fake-probe-calls)))
+        ;; due: runs again; 150 * 2.5 is capped at 200
+        (setq fleet-test-fake-probe-results (list '(:exit 1 :output "runs=0\n")))
+        (should (= 1 (fleet-core-run-due-probes store (fleet-core-test-iso-after t0 160))))
+        (should (eql 200 (plist-get (fleet-core-test-probe-state store tid) :every)))
+        (should (= 0 (length (fleet-core-test-system-messages store rt))))
+        ;; exit 0 fires the wait
+        (setq fleet-test-fake-probe-results (list '(:exit 0 :output "runs=1\n")))
+        (should (= 1 (fleet-core-run-due-probes store (fleet-core-test-iso-after t0 400))))
+        (let* ((task (fleet-store-get store "tasks" tid))
+               (ev (car (fleet-core-test-wait-events store tid "wait-probe-fired")))
+               (m (car (fleet-core-test-system-messages store rt))))
+          (should (null (plist-get task :wait-deadline)))
+          (should-not (fleet-core-probe-state (plist-get task :detail)))
+          (should (string-match-p "condition met after 3 probe" (plist-get task :detail)))
+          (should (eql 0 (plist-get ev :actionable)))
+          (should (equal "condition-met" (plist-get (plist-get ev :p) :outcome)))
+          (should (equal "runs=1\n" (plist-get (plist-get ev :p) :output)))
+          (should (eql 3 (plist-get (plist-get ev :p) :probes)))
+          (should (equal (plist-get m :id) (plist-get (plist-get ev :p) :message-id)))
+          (should (string-match-p "your condition wait \"settle run\" fired" (plist-get m :text)))
+          (should (string-match-p "runs=1" (plist-get m :text))))
+        (should (= 0 (fleet-core-test-receipts store fid "wait-probe-fired")))
+        ;; a fired wait is never probed again
+        (should (= 0 (fleet-core-run-due-probes store (fleet-core-test-iso-after t0 4000))))
+        (should (= 3 (length fleet-test-fake-probe-calls)))))))
+
+(ert-deftest fleet-core-probe-errors-fire-after-a-streak-and-horizon-stops-the-wait ()
+  "Anything but exit 0/1 -- another exit, a timeout, a spawn failure -- is an
+error that keeps the interval; a \"not yet\" resets the streak; three in a
+row fire the wait with the error.  A horizon reached without firing sends
+the operator the stop-and-report instruction.  A result for a superseded
+wait is ignored."
+  (fleet-test-with-fakes
+    (let* ((fid (fleet-core-test-fleet store))
+           (tid (plist-get (fleet-core-test-study store fid) :id)))
+      (fleet-core-test-start store tid)
+      (let* ((rt (fleet-core-test-runtime store tid))
+             (_ (fleet-core-test-probe-wait store rt :argv ["probe"] :every-sec 60 :backoff 2.0))
+             (t0 (fleet-paths-now)))
+        (cl-flet ((run (secs result)
+                    (setq fleet-test-fake-probe-results (list result))
+                    (should (= 1 (fleet-core-run-due-probes store (fleet-core-test-iso-after t0 secs))))
+                    (fleet-core-test-probe-state store tid)))
+          (should (eql 1 (plist-get (run 0 '(:exit 7 :output "boom")) :errors)))
+          (should (eql 60 (plist-get (fleet-core-test-probe-state store tid) :every)))
+          (should (equal "7" (plist-get (fleet-core-test-probe-state store tid) :exit)))
+          (should (eql 2 (plist-get (run 100 '(:exit 124 :timed-out t :output "")) :errors)))
+          (should (equal "timeout" (plist-get (fleet-core-test-probe-state store tid) :exit)))
+          ;; not yet resets the streak and backs off
+          (let ((st (run 200 '(:exit 1 :output ""))))
+            (should (eql 0 (plist-get st :errors)))
+            (should (eql 120 (plist-get st :every))))
+          (should (eql 1 (plist-get (run 400 '(:exit -1 :output "" :error "spawn failed")) :errors)))
+          (should (equal "spawn-error" (plist-get (fleet-core-test-probe-state store tid) :exit)))
+          (should (eql 2 (plist-get (run 600 '(:exit 2 :output "")) :errors)))
+          (should (= 0 (length (fleet-core-test-system-messages store rt))))
+          (setq fleet-test-fake-probe-results (list '(:exit 3 :output "no such table")))
+          (should (= 1 (fleet-core-run-due-probes store (fleet-core-test-iso-after t0 800)))))
+        (let ((ev (car (fleet-core-test-wait-events store tid "wait-probe-fired")))
+              (m (car (fleet-core-test-system-messages store rt))))
+          (should (equal "probe-errors" (plist-get (plist-get ev :p) :outcome)))
+          (should (eql 3 (plist-get (plist-get ev :p) :errors)))
+          (should (eql 0 (plist-get ev :actionable)))
+          (should (string-match-p "probe failed 3 times in a row (last: 3)" (plist-get m :text)))
+          (should (string-match-p "no such table" (plist-get m :text))))
+        (should (null (plist-get (fleet-store-get store "tasks" tid) :wait-deadline)))
+        ;; a stale result (an older wait) changes nothing
+        (let ((old (fleet-core-test-probe-wait store rt :argv ["probe"])))
+          (fleet-core-test-probe-wait store rt :argv ["probe2"])
+          (let ((before (fleet-store-get store "tasks" tid)))
+            (should-not (fleet-core-probe-result store tid old '(:exit 0 :output "x")))
+            (should (equal (plist-get before :detail) (plist-get (fleet-store-get store "tasks" tid) :detail)))
+            (should (plist-get (fleet-store-get store "tasks" tid) :wait-deadline))))
+        ;; horizon: a probe wait whose horizon passed is closed with the stop instruction
+        (fleet-core-test-probe-wait store rt :argv ["probe"] :horizon (fleet-core-test-iso -1))
+        (setq fleet-test-fake-probe-results nil)
+        (should (= 0 (fleet-core-run-due-probes store)))
+        (should (= 1 (fleet-core-expire-waits store)))
+        (let ((ev (car (last (fleet-core-test-wait-events store tid "wait-deadline-expired"))))
+              (m (car (last (fleet-core-test-system-messages store rt)))))
+          (should (eql 0 (plist-get ev :actionable)))
+          (should (eq t (plist-get (plist-get ev :p) :probe)))
+          (should (string-match-p "reached its horizon .* without firing (0 probe(s))" (plist-get m :text)))
+          (should (string-match-p "Stop waiting" (plist-get m :text)))
+          (should (string-match-p "report `done` or `blocked`" (plist-get m :text)))
+          (should (string-match-p "the user decides" (plist-get m :text))))
+        (should (string-match-p "wait horizon reached" (plist-get (fleet-store-get store "tasks" tid) :detail)))
+        ;; the horizon fallback follows the deadline rule: unreachable operator -> supervisor
+        (fleet-core-test-probe-wait store rt :argv ["probe"] :horizon (fleet-core-test-iso -1))
+        (fleet-store-transaction store (fleet-store-update store "fleets" fid (list :lifecycle "parked")))
+        (should (= 1 (fleet-core-expire-waits store)))
+        (should (eql 1 (plist-get (car (last (fleet-core-test-wait-events store tid "wait-deadline-expired"))) :actionable)))))))
+
+(ert-deftest fleet-core-probes-run-one-per-task-four-in-all-never-stacked ()
+  "At most one probe per task and `fleet-core-probe-max-in-flight' in all; a
+running probe is skipped, not stacked, and a due probe beyond the cap starts
+at a later tick.  The kill switch stops running probes and refuses new ones."
+  (fleet-test-with-fakes
+    (let* ((fid (fleet-core-test-fleet store))
+           (tids (cl-loop for i from 1 to 5 collect (plist-get (fleet-core-test-study store fid (format "s%d" i)) :id))))
+      (dolist (tid tids) (fleet-core-test-start store tid))
+      (dolist (tid tids) (fleet-core-test-probe-wait store (fleet-core-test-runtime store tid) :argv ["probe"]))
+      (setq fleet-test-fake-probe-results (make-list 5 'hang))
+      (should (= 4 (fleet-core-run-due-probes store)))
+      (should (= 0 (fleet-core-run-due-probes store)))
+      (should (= 4 (hash-table-count fleet-core--probes-in-flight)))
+      (should (= 4 (length fleet-test-fake-probe-calls)))
+      (should (= 4 (length (cl-remove-duplicates (mapcar (lambda (c) (plist-get c :task-id)) fleet-test-fake-probe-calls) :test #'equal))))
+      ;; one answers: its slot frees and the fifth task starts; the answered one is not yet due again
+      (let* ((first (car (last fleet-test-fake-probe-calls))))
+        (funcall (plist-get first :callback) '(:exit 1 :output ""))
+        (should (= 3 (hash-table-count fleet-core--probes-in-flight)))
+        (should (= 1 (fleet-core-run-due-probes store)))
+        (should (= 4 (hash-table-count fleet-core--probes-in-flight)))
+        (should (= 5 (length (cl-remove-duplicates (mapcar (lambda (c) (plist-get c :task-id)) fleet-test-fake-probe-calls) :test #'equal))))
+        ;; a duplicate answer of the same run is harmless
+        (funcall (plist-get first :callback) '(:exit 0 :output ""))
+        (should (= 4 (hash-table-count fleet-core--probes-in-flight)))
+        (should (= 0 (fleet-store-scalar store "SELECT COUNT(*) FROM events WHERE kind = 'wait-probe-fired'"))))
+      ;; kill switch
+      (clrhash fleet-core--probes-in-flight)
+      (let ((fleet-wait-probes-enabled nil))
+        (should (= 0 (fleet-core-run-due-probes store)))
+        (fleet-test-should-fail 'probes-disabled
+          (fleet-core-test-probe-wait store (fleet-core-test-runtime store (car tids)) :argv ["probe"]))))))
+
+(ert-deftest fleet-core-probe-resumes-after-an-owner-restart ()
+  "Persistence without a schema change: the spec is in the `task-paused'
+payload and the schedule in tasks.detail.  After a restart (fresh in-flight
+table, reopened store) a due probe runs at the first tick with the recorded
+argv and interval; one interrupted mid-run (its next time already past) runs
+again; one not yet due keeps waiting."
+  (fleet-test-with-fakes
+    (let* ((fid (fleet-core-test-fleet store))
+           (tid (plist-get (fleet-core-test-study store fid) :id)))
+      (fleet-core-test-start store tid)
+      (let* ((rt (fleet-core-test-runtime store tid))
+             (t0 (fleet-paths-now)))
+        (fleet-core-test-probe-wait store rt :argv ["sqlite3" "-readonly" "x.db" "select 1"] :every-sec 900)
+        ;; interrupted: the run started, then the owner died before it answered
+        (setq fleet-test-fake-probe-results (list 'hang))
+        (should (= 1 (fleet-core-run-due-probes store)))
+        (fleet-store-close store)
+        (setq store (fleet-store-open (fleet-paths-db-file)))
+        (let ((fleet-core--probes-in-flight (make-hash-table :test 'equal)))
+          (setq fleet-test-fake-probe-results (list '(:exit 1 :output "")))
+          (should (= 1 (fleet-core-run-due-probes store)))
+          (should (equal '("sqlite3" "-readonly" "x.db" "select 1") (plist-get (car fleet-test-fake-probe-calls) :argv)))
+          (should (eql 900 (plist-get (fleet-core-test-probe-state store tid) :every))))
+        ;; restart again while not due: nothing runs until it is
+        (fleet-store-close store)
+        (setq store (fleet-store-open (fleet-paths-db-file)))
+        (let ((fleet-core--probes-in-flight (make-hash-table :test 'equal)))
+          (should (= 0 (fleet-core-run-due-probes store (fleet-core-test-iso-after t0 600))))
+          (setq fleet-test-fake-probe-results (list '(:exit 0 :output "ok")))
+          (should (= 1 (fleet-core-run-due-probes store (fleet-core-test-iso-after t0 960))))
+          (should (= 1 (length (fleet-core-test-wait-events store tid "wait-probe-fired")))))))))
 
 (ert-deftest fleet-core-wait-refuses-terminal-jobs-far-deadlines-and-foreign-jobs ()
   "A wait on one's own external job that is already terminal does not pause:
 the result returns the job's state and disposition so the operator continues
-with the outcome (a superseded wait on a completed job is what the watchdog
-would otherwise have to report).  Deadlines must be ISO-8601 and within
+with the outcome rather than sleeping until a deadline on a job that will
+never change.  Deadlines must be ISO-8601 and within
 `fleet-wait-deadline-max-sec'; another task's job id is refused.  No refusal
 writes anything."
   (fleet-test-with-fakes
@@ -2041,7 +2236,24 @@ anything is stopped; \"default\" returns to the configured default."
       ;; and when nothing can collect it, `blocked' rather than a silent park
       (should (string-match-p "\\(publish\\|report\\)[^.]*blocked" text))))
   ;; the prohibition is scoped: a wait something really does update is still doctrine
-  (should (string-match-p "long job in legs" (fleet-core--prompt "operator"))))
+  (should (string-match-p "condition wait" (fleet-core--prompt "operator"))))
+
+;; Doctrine regression for design note 25: nobody watches by being woken.
+(ert-deftest fleet-core-prompts-teach-condition-waits-and-no-relay ()
+  (let ((case-fold-search t))
+    (let ((op (fleet-core--prompt "operator")))
+      (should (string-match-p "never poll" op))
+      (should (string-match-p "fleet_wait[^.]*probe" op))
+      (should (string-match-p "exits 0 when the[ \n]+condition holds and 1 when it does not" op))
+      (should (string-match-p "at the horizon, stop waiting" op))
+      (should (string-match-p "never your own job row" op))
+      (should (string-match-p "60-minute cap[^.]*;[ \n]+at its deadline Fleet wakes you, not your[ \n]+supervisor" op))
+      (should-not (string-match-p "watchdog" op)))
+    (should (string-match-p "condition wait with a probe and a horizon" (fleet-core--prompt "ops")))
+    (let ((cmd (fleet-core--prompt "commander")))
+      (should (string-match-p "never watch anything by being woken" cmd))
+      (should (string-match-p "go to the operator, not to you" cmd)))
+    (should (string-match-p "do not relay wait deadlines" (fleet-core--prompt "lieutenant")))))
 
 ;; Also a doctrine regression: the boot payload warns about an oversized
 ;; `context.md' but only the prompt teaches the convention that avoids it.

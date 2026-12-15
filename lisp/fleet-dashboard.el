@@ -99,7 +99,10 @@ eca/status/runtime/nil."
        ((equal phase "failed") (out 'failed "status" detail t))
        ((equal phase "done")
         (out 'done "status" (if (equal turn "running") (format "%s · still responding" detail) detail) nil))
-       ((equal phase "paused") (out 'paused "status" (format "waiting: %s" (or (plist-get task :wait-reason) detail)) nil))
+       ((equal phase "paused")
+        (out 'paused "status" (concat (format "waiting: %s" (or (plist-get task :wait-reason) detail))
+                                      (fleet-dashboard--probe-summary task))
+             nil))
        ((and rt (equal turn "running"))
         (out 'working "eca" (if tool (format "%s · tool %s %s" detail (plist-get tool :name) (fleet-dashboard--age (plist-get tool :since))) detail) nil))
        ;; Last working status with an observed runtime: idle is stated, not implied execution.
@@ -107,6 +110,22 @@ eca/status/runtime/nil."
         (out 'working "status" (if (equal turn "idle") (format "%s · idle, awaiting next step" detail) detail) nil))
        ((equal lifecycle "ready") (out 'suspended nil "ready to start" nil))
        (t (out 'unknown nil (if (string-empty-p detail) "no execution evidence" detail) t))))))
+
+(defun fleet-dashboard--probe-summary (task)
+  "\" · probe every … · next … · last exit … · horizon …\" for TASK's
+condition wait, or \"\" when it is not on a live probe schedule
+\(`fleet-core-probe-state')."
+  (let ((state (fleet-core-probe-state (plist-get task :detail)))
+        (horizon (plist-get task :wait-deadline)))
+    (if (not (and state horizon))
+        ""
+      (cl-flet ((at (iso fmt) (let ((s (fleet-paths-time-float iso))) (if s (format-time-string fmt (seconds-to-time s)) "?")))
+                (span (secs) (cond ((< secs 120) (format "%ds" secs))
+                                   ((< secs 7200) (format "%dm" (/ secs 60)))
+                                   (t (format "%dh" (/ secs 3600))))))
+        (format " · probe every %s · next %s · last exit %s · horizon %s"
+                (span (plist-get state :every)) (at (plist-get state :next) "%H:%M")
+                (or (plist-get state :exit) "-") (at horizon "%b %d %H:%M"))))))
 
 (defun fleet-dashboard-commander-status (fleet)
   "Return (LABEL SEVERITY) describing FLEET's commander."

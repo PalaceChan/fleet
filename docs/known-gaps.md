@@ -92,15 +92,30 @@ Source: [`fleet-core.el`](../lisp/fleet-core.el), [`fleet-rpc.el`](../lisp/fleet
   schemas do not accept `idempotency_key`. Repeated status can create repeated events/decisions. The schema
   overview's blanket statement that every mutation is keyed is too broad. **Close with:** an aligned
   schema/handler/doctrine contract and retry tests. Until then inspect after an uncertain result, don't
-  blindly repeat these calls or invent an unsupported key. Consequence for the wait watchdog
-  (`fleet-core-watch-waits`, design note 20): it anchors a wait on the task's latest `task-paused` event, so
-  a repeated identical `fleet_wait` restarts the watchdog clock (when the watchdog is enabled; it is off by
-  default); the deadline is unaffected.
+  blindly repeat these calls or invent an unsupported key. Consequence for condition waits: a repeated
+  identical `fleet_wait` with a `probe` is a new wait (a new `task-paused` event) and restarts its probe
+  schedule with a run due at once; a probe result for the superseded wait is discarded. The horizon is the
+  new call's deadline.
+- **Condition-wait probes are trusted, not verified:** a `probe` runs the operator's argv as the owner's
+  user with the operator's own reach (a transient systemd unit with RuntimeMaxSec, MemoryMax=256M, `env -i`
+  with PATH/HOME/LANG/USER, the task workspace as cwd). Fleet cannot check that it is read-only or
+  idempotent; that is doctrine. The argv is visible in the `task-paused` payload. The probe schedule lives
+  in `tasks.detail` (no schema change), so an operator's own `fleet_status` while paused replaces it
+  (which ends the wait anyway); the in-flight set is in memory, so after an owner restart a probe that was
+  running reruns at the first tick. `fleet-wait-probes-enabled` nil refuses new probes and stops running
+  existing ones; their horizons still expire. Only the non-native suite covers the runner (through a fake
+  `systemd-run`); real-unit acceptance is pending native opt-in.
+- **Wait delivery needs a reachable operator:** a deadline, a fired probe or a horizon is a `system`
+  message to the task's current operator when the fleet is active and the runtime and its connection are
+  ready; otherwise it falls back to an actionable event for the supervisor. If the operator becomes
+  unreachable after the message is queued (connection lost before dispatch), the message stays queued or is
+  cancelled with the runtime like any other operator message; `runtime-lost` is the supervisor's signal then.
 - **Waits on unregistered job ids:** `fleet_wait`/`fleet_status paused` judge `job_id` only when it names a
   row in `external_jobs` (own task: terminal state returns instead of pausing; another task's: `forbidden`).
   An id nothing was registered under pauses as declared, since Fleet has no record to compare it with, and
   the row's `state` is the operator's own claim: the 2026-09-19 incident's job still read `running` when
-  the wait was declared, so the terminal-job return would not have caught it; the watchdog would have.
+  the wait was declared, so the terminal-job return would not have caught it; only the deadline (now a
+  message to the operator itself) bounds such a wait.
   **Close with (if wanted):** require registration before a wait names a job, as doctrine already says.
 - **A registered job with no writer:** the complementary gap, and the one that bites. While the
   registering task has a runtime not proven stopped, `fleet-core-external-job` (exposed as
@@ -114,9 +129,11 @@ Source: [`fleet-core.el`](../lisp/fleet-core.el), [`fleet-rpc.el`](../lisp/fleet
   terminal-job return applies, and the declared wait could only end at its deadline
   (`fdcb0da5-b565-4a43-85ad-5ddda7e8b0de` at 12:19:43.449Z, child done 12:21:18.602Z,
   `1ed84647-7eac-4bfb-b7ac-9439cd7c4c9d` at 12:50:21.155Z; design note 22). What shipped for it is
-  **doctrine plus the opt-in watchdog, not a mechanism**: the operator/ops prompts forbid waiting on a
-  spawned child's announcement and require bounded same-turn collection then a terminal job update, or
-  `blocked`; `quickstart.md` shows the owner the watchdog setting. Fleet still cannot tell a truthful
+  **doctrine, not a mechanism**: the operator/ops prompts forbid waiting on a spawned child's announcement
+  and require bounded same-turn collection then a terminal job update, or `blocked`. (The opt-in wait
+  watchdog that also covered it was retired in December 2026: it woke supervisors every period of every
+  wait at a measured ~$3.85 per wake; a condition wait's probe can query the child system instead.) Fleet
+  still cannot tell a truthful
   `running` from an abandoned one. **Close with (if wanted):** a real completion callback owned by the
   child system, or an explicitly designed adapter (TODO D12); not by trusting `completion_source` prose.
 - **Task scope and delivery parameters:** `context_paths` is recorded at creation but is not wired into

@@ -174,6 +174,14 @@ Use [the native checklist](docs/testing.md#pending-native-acceptance) and retain
   - **Start:** [pending native acceptance](docs/testing.md#pending-native-acceptance).
   - **Coordinate:** test affected contracts after their relevant fixes; partial coverage does not close V02.
 
+- [ ] **V03 — Native acceptance of condition-wait probes** · **easy**
+  - **Payoff:** the zero-token watch is proven on real user systemd, not only through a fake `systemd-run`.
+  - **Done:** in a disposable root with owner opt-in, a probe unit for `true`, `false` and an overrun
+    reports exit 0, 1 and timeout (124) through `fleet-runtime-run-probe`; the unit is collected, its
+    environment has no provider key or Fleet credential, and an Emacs-side kill leaves no unit behind
+    beyond RuntimeMaxSec. Then one live condition wait fires to its operator with no supervisor wake.
+  - **Start:** `fleet-runtime-probe-argv`, `fleet-runtime-run-probe`; [probe gap](docs/known-gaps.md#authority-and-interface).
+
 ## 4. Situational correctness and robustness
 
 Prioritize when the affected workflow is used; these are not merely cosmetic. F14 is especially relevant
@@ -199,7 +207,8 @@ before adding automatic retries, and F12 before migration/restore or frequent li
   - **Done:** align status/wait schema, handlers and doctrine on a replay-safe contract; test repeated
     identical submissions, conflicting reuse and uncertain results. Plan compatibility for existing callers;
     do not simply tell an agent to send keys rejected by the current schema. A replayed identical
-    `fleet_wait` must not restart the wait watchdog's clock (it anchors on the latest `task-paused` event).
+    `fleet_wait` with a `probe` must not restart its probe schedule (it anchors on the latest `task-paused`
+    event).
   - **Start:** core/RPC/store, `schema/tools-v1.json`; [idempotency evidence](docs/known-gaps.md#authority-and-interface).
 
 - [ ] **F15 — Align the advertised tool interface with actual behavior** · **medium**
@@ -307,17 +316,19 @@ reprioritizes it. An easy label is not a reason to implement unsolicited UI or p
     (`working` does not count) now records an actionable `turn-unreported` at turn end, so the reply case (the three 2026-09 handoff
     stalls) is closed; what remains is a silent finish nobody asked for through Fleet.
   - **Done if selected:** define the evidence that distinguishes "idle, awaiting the commander" from
-    "stalled" without polling a model; emit one actionable event per incident through the same tick and
-    idempotency rule as the wait watchdog (design note 20; opt-in like it). Coordinate with F06 (stuck lanes) and F11.
-  - **Evidence:** the 2026-09-19 wait incident was a declared wait, which note 20 now covers; the undeclared
-    case is out of its scope.
+    "stalled" without polling a model; emit one actionable event per incident from the supervisor tick,
+    idempotent per incident. Do not resurrect a periodic supervisor wake: the retired wait watchdog (design
+    note 20) cost ~$3.85 per wake and carried no news. Coordinate with F06 (stuck lanes) and F11.
+  - **Evidence:** the 2026-09-19 wait incident was a declared wait, whose deadline now wakes the operator
+    itself; the undeclared case is out of its scope.
 
 - [ ] **D12 — A real completion signal for spawned agent children** · **hard**
   - **Payoff:** a task whose child session finishes learns it then, instead of at its wait's deadline.
   - **Residual after the 2026-09-20 incident (design note 22):** what shipped is doctrine — the operator
     and ops prompts forbid waiting on a spawned child's auto-announcement and require bounded same-turn
-    collection followed by a terminal `fleet_external_job` update, else `blocked` — plus the owner's
-    opt-in wait watchdog as an alarm. Neither is a completion path: while the operator lives,
+    collection followed by a terminal `fleet_external_job` update, else `blocked`. (The opt-in wait
+    watchdog that served as an alarm was retired in December 2026; a condition wait whose probe queries
+    the child system is the cheap watch now.) Doctrine is not a completion path: while the operator lives,
     `fleet_external_job` remains the only writer of its `external_jobs` row (settling — design note 24 —
     waits for the task's runtime to be gone), so a registered child job's `running` is the operator's claim and nothing
     external updates it ([registered job with no writer](docs/known-gaps.md#authority-and-interface)).

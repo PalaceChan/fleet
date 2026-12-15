@@ -974,15 +974,16 @@ Expose compact tools with precise enums rather than a large family of aliases:
     recording a user decision.
 
 - **Tool:** `fleet_wait`
-  - **Inputs/result summary:** Reason, bounded deadline, external job ID if applicable, and who/how completion
-    will be reported. The deadline must be ISO-8601 and no more than `fleet-wait-deadline-max-sec` (default
-    60 minutes) ahead (`invalid-wait`, `wait-deadline-too-far`); the same core path serves `fleet_status`
-    `paused`. When the job ID names one of the task's own external jobs that is already `completed`, `failed`
-    or `cancelled`, nothing is paused or written and the result carries `paused: false` with the job's state
-    and disposition; another task's job ID is `forbidden`; an unregistered ID pauses as declared. While
-    paused, when the owner enables the wait watchdog (§9.3, note 20; `fleet-wait-watchdog-sec`, off by
-    default, 300 suggested), it reports the task to its fleet at every whole multiple of that threshold
-    as an actionable `runtime-waiting-long` event.
+  - **Inputs/result summary:** Reason, bounded deadline, external job ID if applicable, optional `probe`,
+    and who/how completion will be reported. The deadline must be ISO-8601 and no more than
+    `fleet-wait-deadline-max-sec` (default 60 minutes) ahead (`invalid-wait`, `wait-deadline-too-far`); with
+    a `probe` (argv, `every_sec` >= 60, `backoff` >= 1.0, `max_every_sec`, `timeout_sec` <= 60) it is a
+    condition wait whose deadline is a horizon of up to `fleet-wait-probe-horizon-max-sec` (default 3 days),
+    refused with `probes-disabled` when the owner turned probes off. The same core path serves
+    `fleet_status` `paused`. When the job ID names one of the task's own external jobs that is already
+    `completed`, `failed` or `cancelled`, nothing is paused or written and the result carries `paused:
+    false` with the job's state and disposition; another task's job ID is `forbidden`; an unregistered ID
+    pauses as declared. The deadline, a fired probe and a horizon wake the operator (§9.3, note 25).
 
 - **Tool:** `fleet_cleanup_evidence`
   - **Inputs/result summary:** Read-only preservation/ownership/quiescence evidence for a task.
@@ -1095,21 +1096,18 @@ uncertainty.
 
 - A permission prompt/question immediately becomes a structured pending item.
 - A lost process/transport becomes an execution observation and actionable event once per incident.
-- A declared wait has a reason and deadline. A timer emits one deadline-expired event if no subsequent
-  phase/completion superseded it.
-- When the owner enables it (`fleet-wait-watchdog-sec` > 0; default 0), a wait that lasts is reported before
-  its deadline: at every whole multiple of `fleet-wait-watchdog-sec` since the wait was declared (its latest
-  `task-paused` event), `fleet-core-watch-waits` emits one actionable
-  `runtime-waiting-long` event to the fleet that owns the task (a lieutenant's fleet for a lieutenant's
-  task; the root commander sees it only through the lieutenant, like every task event). The payload carries
-  the reason, job id and the job's recorded state, the declared deadline, seconds waited, the threshold and
-  the multiple. Idempotency is by the multiple: a tick emits only when the current multiple exceeds the
-  last one reported for this wait, so nothing repeats within a window and a slow tick does not catch up.
-  A superseding status is a new wait (own clock) or no wait; an expired wait has no deadline; neither is
-  reported. The supervisor tick runs expiry first, so a wait is never reported both as expired and as long.
+- A declared wait has a reason and deadline. A timer closes it once if no subsequent phase/completion
+  superseded it: one `wait-deadline-expired` event and one `system` message to the task's operator
+  (`fleet-core--wake-operator`). The event is actionable for the supervisor only when the operator cannot be
+  reached (fleet not active, runtime or connection not ready); a silent operator turn on that message is a
+  `turn-unreported` (note 23). No event is emitted while a wait is merely long (note 25).
+- A condition wait carries a probe Fleet runs on the same tick (`fleet-core-run-due-probes`): exit 0 fires
+  it (`wait-probe-fired`, output head to the operator), exit 1 backs off, anything else is an error and
+  three in a row fire it with the error; the horizon closes it like a deadline, with the instruction to stop
+  and report. At most one probe per task and four in all; nothing is stacked.
 - A wait on an external job that is already terminal is not a wait: `fleet_wait`/`fleet_status paused`
-  return the job's state and disposition instead of pausing, and a declared deadline is bounded by
-  `fleet-wait-deadline-max-sec` so no single declaration can park a task beyond the watchdog's reach.
+  return the job's state and disposition instead of pausing, and a plain deadline is bounded by
+  `fleet-wait-deadline-max-sec` so no single declaration can park a task silently for long.
 - Registering an external job is bookkeeping, not an adapter. While the registering task has a runtime
   that is not proven stopped, `fleet_external_job` from that operator is the only writer of its
   `external_jobs` row, so a `completion_source` naming a push Fleet cannot
@@ -2214,7 +2212,8 @@ Each was driven by evidence from the installed pair (see `docs/eca-compatibility
     Owner model choices stay in owner configuration: no policy file means no policy, and a malformed one
     refuses task creation and is reported in the commander's boot message rather than silently ignored.
 20. **Long waits are reported before their deadline; terminal jobs are not waited on (openclaw,
-    2026-09-19).** An operator registered an external job it had launched itself, read the job's result,
+    2026-09-19).** *(The watchdog half was retired by note 25; the terminal-job return and the deadline
+    cap stand.)* An operator registered an external job it had launched itself, read the job's result,
     and then called `fleet_wait` on that job with a 13-minute deadline "for its completion event" — an
     event nothing would ever push, since the job row was the operator's own and still said `running`. The
     wait was accepted (§9.3 was satisfied: reason, deadline, one expiry event), `task-paused` is not
@@ -2318,7 +2317,8 @@ Each was driven by evidence from the installed pair (see `docs/eca-compatibility
     at or after the message's, it appends one actionable `turn-unreported` event carrying `:message-id`,
     which travels the ordinary `fleet-store-actionable-event-hook` wake path. The first four are the kinds
     `fleet-core-task-status` appends as actionable; `task-paused` is not actionable but is a declared
-    durable wait whose deadline wakes the commander, so it counts as a published status. `task-working`
+    durable wait whose deadline wakes the commander (since note 25: the operator, or the commander if the
+    operator cannot be reached), so it counts as a published status. `task-working`
     does not count: it wakes nobody, and a bare `working` answer followed by silence is the stall itself.
     At most one event per message by construction, since a message finishes once. It is the smallest form: one query beside an existing turn-end check, one event
     kind, no timer, table, column or knob, and zero delay. An idle-state watchdog on the tick was
@@ -2360,3 +2360,34 @@ Each was driven by evidence from the installed pair (see `docs/eca-compatibility
     out of `tasks` and with it the only place the job id appeared. Deliberately not done: no auto-expiry
     or sweep, no bulk settle, no change to `fleet_external_job` for operators, and nothing external is
     stopped or contacted.
+
+25. **Waits wake the operator; condition waits; the wait watchdog is retired (wake-cost study, 2026-12-15).**
+    On Dec 13-14 the openclaw lieutenant was woken 303 times, 233 of them by `runtime-waiting-long` (the
+    owner had set `fleet-wait-watchdog-sec` to 600) and 56 by `wait-deadline-expired`, each a cold
+    ~740k-token cache write at ~$3.85, and each answered by hand-relaying "check now" to the operator. A
+    declared wait plus its deadline is the contract, so a periodic report on it never carried news. Three
+    changes. The watchdog (`fleet-core-watch-waits`, `runtime-waiting-long`, `fleet-wait-watchdog-sec`) is
+    removed; old events still read and render. `fleet-core-expire-waits` now hands the expiry to the
+    operator: the `wait-deadline-expired` event is non-actionable and a `system` message, pinned to the
+    brief revision, goes to the task's current runtime in the same transaction, and the supervisor kicks the
+    lane through `fleet-core-operator-message-sink`. When the operator cannot take it — fleet parking or
+    parked (operator messages are held), task not active, runtime or connection not ready — no message is
+    queued and the event is actionable as before, with the reason in `:fallback`, so it is never lost; and
+    `turn-unreported` (note 23) now also covers `system`-origin messages, so an operator that reads Fleet's
+    message and goes quiet still reaches its supervisor exactly once. Third, *condition waits*: `fleet_wait`
+    and `fleet_status` `wait` take an optional `probe`, a read-only command that Fleet runs from the existing
+    30 s tick at no token cost, asynchronously, as its own `systemd-run --user` transient unit (RuntimeMaxSec,
+    MemoryMax=256M, `env -i` with PATH/HOME/LANG/USER, the workspace as cwd, coreutils `timeout` inside
+    because `systemd-run --wait` reports a RuntimeMaxSec kill as exit 1), with output capped at 4 KB. Exit 0
+    fires the wait (`wait-probe-fired`, non-actionable, the output head in the operator's message), exit 1
+    backs the interval off, any other result is an error and three in a row fire the wait with the error.
+    The deadline becomes a horizon of up to `fleet-wait-probe-horizon-max-sec` (3 days); at it the operator
+    is told to stop waiting and report `done`/`blocked` as its brief says, the user deciding what next.
+    Persistence needs no schema change: the normalized probe is in the `task-paused` payload, and the
+    schedule (probes run, last exit, next due time, current interval, error streak) is the parseable prefix of
+    `tasks.detail` (`fleet-core-probe-state`), which the dashboard renders as cadence, next time, last exit
+    and horizon; the in-flight set is in memory, so after a restart a due or interrupted probe runs at the
+    first tick. A result carries the task, the wait's event id, a run token and the owner epoch, and is
+    dropped if any no longer matches. `fleet-wait-probes-enabled` is the owner's kill switch
+    (`probes-disabled`). Deliberately not done: no probe for supervisors, no on-horizon "report upstream"
+    option, no wake cap or overlay (separate changes), and no code check that a probe is read-only.
