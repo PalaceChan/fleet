@@ -127,6 +127,28 @@ systemd-owned process; **Emacs** owns state, scheduling and the dashboard.
    entry into your global config (with a backup and a diff you confirm) if you want it visible there. Fleet
    never enables blanket trust; your `toolCall.approval` policy stays yours.
 
+   **Context settings.** The same overlay sets ECA auto-compaction and, for supervisors, the 1-hour
+   Anthropic prompt cache, so long-lived commanders stay small and a wake minutes after the last one
+   re-reads a warm cache:
+
+   | Defcustom | Default | ECA key | Roles |
+   |---|---|---|---|
+   | `fleet-supervisor-auto-compact-percentage` | `20` | `autoCompactPercentage` | root commanders, lieutenants |
+   | `fleet-operator-auto-compact-percentage` | `40` | `autoCompactPercentage` | operators |
+   | `fleet-supervisor-cache-retention` | `"long"` | `providers.anthropic.cacheRetention` | root commanders, lieutenants |
+
+   ECA's own defaults are 75 % and `"short"` (5 minutes); operators keep `"short"`. `nil` omits a key and
+   leaves ECA's default. The overlay is deep-merged *under* `~/.config/eca/config.json` and any workspace
+   `.eca/config.json`, so your other `providers` settings are kept and a value you set there for the same
+   key wins over Fleet's, for every role ([details](docs/eca-compatibility.md#configuration-and-environment-facts)).
+   The settings apply to runtimes **launched after** the change: replace the root commander and each
+   lieutenant once (`fleet-commander-replace`); operators pick them up at their next start.
+
+   **Wake cap.** A supervisor gets at most `fleet-supervisor-wake-cap-per-hour` (default 12; `nil` or `0`
+   disables) automatic wakes per rolling hour, a backstop against a wake loop. Further events are held, never
+   dropped, and go out together in one wake as soon as the window allows; the dashboard header shows
+   `wake-rate-capped until HH:MM`. Your own messages to a commander are never capped.
+
    **Approvals.** ECA always asks before a native file or shell tool touches a path outside the session's
    workspace roots, regardless of `toolCall.approval` (`allow` rules cannot override that built-in check).
    Fleet sets each runtime's roots to what its brief covers (task directory plus the studied repository or

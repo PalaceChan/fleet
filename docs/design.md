@@ -1053,7 +1053,12 @@ Delivery rule:
 
 1. If fleet parked/parking, supervision paused, commander unavailable/busy, human draft present, or the
    **commander** has a pending permission/question: retain the event and do not inject. An operator's pending
-   question is a reason to wake, not suppress, the commander.
+   question is a reason to wake, not suppress, the commander. Last, as a backstop against a runaway wake
+   loop: if that supervisor runtime already received `fleet-supervisor-wake-cap-per-hour` (default 12; nil
+   or 0 disables) `wake`/`reminder` messages in the last hour, admission is `wake-rate-capped`. Receipts
+   stay pending; the 30 s supervisor tick re-kicks the fleet once the oldest wake leaves the window, and that
+   wake claims the held receipts as one batch (claim limit unchanged). Human and commander messages are not
+   wakes and are never capped.
 2. In one short transaction select eligible pending receipts, claim them under a new batch, and insert exactly
    one queued wake message containing concise facts/artifact pointers. Enforce one active batch claim per
    receipt. Reentrant scheduling callbacks cannot claim it twice.
