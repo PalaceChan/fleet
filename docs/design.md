@@ -2401,6 +2401,7 @@ Each was driven by evidence from the installed pair (see `docs/eca-compatibility
     dropped if any no longer matches. `fleet-wait-probes-enabled` is the owner's kill switch
     (`probes-disabled`). Deliberately not done: no probe for supervisors, no on-horizon "report upstream"
     option, no wake cap or overlay (separate changes), and no code check that a probe is read-only.
+
 26. **Context persistence is Fleet's job, not discipline (wake-cost study §6.3/§6.4, 2026-12-15).** ECA
     auto-compacts every chat once usage crosses `autoCompactPercentage`; 13 commander drops of more than
     50 % were already in the store, each followed by normal work. Fleet's role doctrine arrives as the
@@ -2427,7 +2428,9 @@ Each was driven by evidence from the installed pair (see `docs/eca-compatibility
     Both are queued with `no-dispatch` and go out from the turn-end handler's zero-timer lane dispatch,
     behind human, boot and commander messages; an operator's carries the brief revision, so a retask
     cancels it before dispatch, and a parked fleet holds it. `system` needed no delivery change to reach a
-    supervisor: the lane accepts any queued origin for the current commander runtime. Replacement
+    supervisor: the lane accepts any queued origin for the current commander runtime. Neither ever counts
+    as an unanswered message for `turn-unreported` (`fleet-supervisor--check-turn-reported` skips them):
+    it is answered by a file edit and nobody waits on a status. Replacement
     (`fleet-commander-replace`, `fleet_lieutenant_replace`) stays for refreshing doctrine or Fleet code; the
     prompts no longer offer it as the answer to context size. Not done: no own detection of ECA's
     compaction marker (the usage drop is the evidence Fleet already records), and no change to the size
